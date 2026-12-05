@@ -28,6 +28,8 @@ import {
   ChevronDown,
   Camera,
   Pencil,
+  ShieldCheck,
+  X,
 } from "lucide-react";
 import { AthleteAvatar } from "@/components/athlete-avatar";
 import { Badge } from "@/components/ui/badge";
@@ -57,16 +59,17 @@ import {
 } from "@/components/ui/sheet";
 import { CossNumberField11 } from "@/components/p-number-field-11";
 import { CossToggleGroup4 } from "@/components/p-toggle-group-4";
-import { Player, Session, Match, ReadyResult } from "@/lib/types";
+import { Player, Session, Match, ReadyResult, TrialSquad } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-export type Tab = "attendance" | "matches" | "roster" | "ready";
+export type Tab = "attendance" | "matches" | "roster" | "ready" | "squad";
 
 const NAV_TABS = [
   { id: "attendance" as Tab, label: "Attendance", icon: ClipboardCheck },
   { id: "matches" as Tab, label: "Matches", icon: CalendarDays },
   { id: "roster" as Tab, label: "Roster", icon: Users },
   { id: "ready" as Tab, label: "Ready Board", icon: Sparkles },
+  { id: "squad" as Tab, label: "Trial Squad", icon: ShieldCheck },
 ];
 
 const ATHLETE_AVATAR_PRESETS = [
@@ -123,6 +126,7 @@ const TAB_ROUTES: Record<Tab, string> = {
   matches: "/coach/matches",
   roster: "/coach/players",
   ready: "/coach/ready",
+  squad: "/coach/squads",
 };
 
 export interface CoachMobileShellProps {
@@ -153,7 +157,7 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
   const urlTab = searchParams?.get("tab") as Tab | null;
 
   const [activeTab, setActiveTab] = useState<Tab>(() => {
-    if (urlTab && ["attendance", "matches", "roster", "ready"].includes(urlTab)) {
+    if (urlTab && ["attendance", "matches", "roster", "ready", "squad"].includes(urlTab)) {
       return urlTab;
     }
     return defaultTab || "attendance";
@@ -164,8 +168,26 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [matches, setMatches] = useState<Match[]>([]);
   const [readyResults, setReadyResults] = useState<ReadyResult[]>([]);
+  const [squads, setSquads] = useState<TrialSquad[]>([]);
+  const [apiError, setApiError] = useState<string | null>(null);
   const [activeSession, setActiveSession] = useState<Session | null>(null);
   const [tourOpen, setTourOpen] = useState(false);
+
+  // Trial Squad State
+  const [squadDate, setSquadDate] = useState<string>(
+    new Date().toISOString().slice(0, 10)
+  );
+  const [squadBusy, setSquadBusy] = useState(false);
+  const [squadActionError, setSquadActionError] = useState<string | null>(null);
+  const [squadCandidatesOpen, setSquadCandidatesOpen] = useState(false);
+  const [squadCandidatesLoading, setSquadCandidatesLoading] = useState(false);
+  const [squadCandidatesData, setSquadCandidatesData] = useState<{
+    candidates: any[];
+    ineligible: any[];
+  } | null>(null);
+  const [showAllAthletesInModal, setShowAllAthletesInModal] = useState(false);
+  const [replaceTargetPlayerId, setReplaceTargetPlayerId] = useState<string | null>(null);
+  const [squadCandidateError, setSquadCandidateError] = useState<string | null>(null);
 
   useEffect(() => {
     try {
@@ -215,12 +237,9 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
   const [newMatchOutcome, setNewMatchOutcome] = useState<"win" | "draw" | "loss">("win");
   const [selectedPlayers, setSelectedPlayers] = useState<Record<string, boolean>>({});
   const [matchScores, setMatchScores] = useState<Record<string, number>>({});
-  const [matchOverrides, setMatchOverrides] = useState<Record<string, boolean>>({});
   const [matchError, setMatchError] = useState<string | null>(null);
 
-  // Session Unlock & Delete States
-  const [unlockSessionConfirmOpen, setUnlockSessionConfirmOpen] = useState(false);
-  const [isUnlockingSession, setIsUnlockingSession] = useState(false);
+  // Session Delete States
   const [deleteSessionConfirmOpen, setDeleteSessionConfirmOpen] = useState(false);
   const [isDeletingSession, setIsDeletingSession] = useState(false);
 
@@ -233,7 +252,6 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
   const [editMatchOutcome, setEditMatchOutcome] = useState<"win" | "draw" | "loss">("win");
   const [editSelectedPlayers, setEditSelectedPlayers] = useState<Record<string, boolean>>({});
   const [editMatchScores, setEditMatchScores] = useState<Record<string, number>>({});
-  const [editMatchOverrides, setEditMatchOverrides] = useState<Record<string, boolean>>({});
   const [editMatchError, setEditMatchError] = useState<string | null>(null);
   const [isUpdatingMatch, setIsUpdatingMatch] = useState(false);
   const [deleteMatchConfirmOpen, setDeleteMatchConfirmOpen] = useState(false);
@@ -242,7 +260,7 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
 
   // Synchronize tab from URL params if present
   useEffect(() => {
-    if (urlTab && ["attendance", "matches", "roster", "ready"].includes(urlTab)) {
+    if (urlTab && ["attendance", "matches", "roster", "ready", "squad"].includes(urlTab)) {
       setActiveTab(urlTab);
     }
   }, [urlTab]);
@@ -260,18 +278,41 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
   // Load all initial data
   const loadData = useCallback(async () => {
     try {
-      const [playersRes, sessionsRes, matchesRes, readyRes] = await Promise.all([
+      const [playersRes, sessionsRes, matchesRes, readyRes, squadsRes] = await Promise.all([
         fetch("/api/players"),
         fetch("/api/sessions"),
         fetch("/api/matches"),
         fetch("/api/ready"),
+        fetch("/api/squads"),
       ]);
 
-      const [pData, sData, mData, rData] = await Promise.all([
-        playersRes.json(),
-        sessionsRes.json(),
-        matchesRes.json(),
-        readyRes.json(),
+      const responses = [
+        { name: "players", res: playersRes },
+        { name: "sessions", res: sessionsRes },
+        { name: "matches", res: matchesRes },
+        { name: "ready", res: readyRes },
+        { name: "squads", res: squadsRes },
+      ];
+
+      const failed = responses.find((item) => !item.res.ok);
+      if (failed) {
+        let msg = `Failed to load ${failed.name} (HTTP ${failed.res.status})`;
+        try {
+          const errJson = await failed.res.json();
+          if (errJson?.error) msg = errJson.error;
+        } catch {}
+        setApiError(msg);
+        toast.error(msg);
+      } else {
+        setApiError(null);
+      }
+
+      const [pData, sData, mData, rData, sqData] = await Promise.all([
+        playersRes.ok ? playersRes.json().catch(() => null) : null,
+        sessionsRes.ok ? sessionsRes.json().catch(() => null) : null,
+        matchesRes.ok ? matchesRes.json().catch(() => null) : null,
+        readyRes.ok ? readyRes.json().catch(() => null) : null,
+        squadsRes.ok ? squadsRes.json().catch(() => null) : null,
       ]);
 
       if (Array.isArray(pData)) setPlayers(pData.filter(isAthleteAccount));
@@ -314,8 +355,12 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
       }
       if (Array.isArray(mData)) setMatches(mData);
       if (Array.isArray(rData)) setReadyResults(rData.filter((r: any) => isAthleteAccount(r.player)));
-    } catch (err) {
+      if (Array.isArray(sqData)) setSquads(sqData);
+    } catch (err: any) {
+      const msg = err?.message || "Failed to load coach desk data";
       console.error("Failed to load coach desk data:", err);
+      setApiError(msg);
+      toast.error(msg);
     }
   }, [sport]);
 
@@ -429,9 +474,15 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
         fetch("/api/ready")
           .then((r) => r.json())
           .then((data) => Array.isArray(data) && setReadyResults(data.filter((r: any) => isAthleteAccount(r.player))));
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        const msg = errData.error || `Failed to update attendance (HTTP ${res.status})`;
+        setApiError(msg);
+        toast.error(msg);
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error("Failed to update attendance:", err);
+      toast.error(err?.message || "Failed to update attendance");
     }
   };
 
@@ -474,9 +525,15 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
         fetch("/api/ready")
           .then((r) => r.json())
           .then((data) => Array.isArray(data) && setReadyResults(data.filter((r: any) => isAthleteAccount(r.player))));
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        const msg = errData.error || `Failed bulk attendance update (HTTP ${res.status})`;
+        setApiError(msg);
+        toast.error(msg);
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error("Failed bulk attendance:", err);
+      toast.error(err?.message || "Failed bulk attendance update");
     }
   };
 
@@ -499,42 +556,15 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
           .then((r) => r.json())
           .then((data) => Array.isArray(data) && setReadyResults(data.filter((r: any) => isAthleteAccount(r.player))));
         toast.success(`Session locked on ${locked.date}`);
-      }
-    } catch (err) {
-      console.error("Failed to lock session:", err);
-    }
-  };
-
-  const handleUnlockSession = async () => {
-    if (!activeSession) return;
-    setIsUnlockingSession(true);
-
-    try {
-      const res = await fetch(`/api/sessions/${activeSession._id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: "open" }),
-      });
-      if (res.ok) {
-        const unlocked = await res.json();
-        setActiveSession(unlocked);
-        setSessions((prev) =>
-          prev.map((s) => (s._id?.toString() === unlocked._id?.toString() ? unlocked : s))
-        );
-        fetch("/api/ready")
-          .then((r) => r.json())
-          .then((data) => Array.isArray(data) && setReadyResults(data.filter((r: any) => isAthleteAccount(r.player))));
-        toast.success(`Session for ${unlocked.date} unlocked for editing`);
-        setUnlockSessionConfirmOpen(false);
       } else {
-        const data = await res.json();
-        toast.error(data.error || "Failed to unlock session");
+        const errData = await res.json().catch(() => ({}));
+        const msg = errData.error || `Failed to lock session (HTTP ${res.status})`;
+        setApiError(msg);
+        toast.error(msg);
       }
     } catch (err: any) {
-      console.error("Failed to unlock session:", err);
-      toast.error(err.message || "Failed to unlock session");
-    } finally {
-      setIsUnlockingSession(false);
+      console.error("Failed to lock session:", err);
+      toast.error(err?.message || "Failed to lock session");
     }
   };
 
@@ -836,7 +866,6 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
   };
 
   const syncMatchEligiblePlayers = (targetDate: string, targetSport: string) => {
-    setMatchOverrides({});
     const sessionForDate = sessions.find(
       (s) =>
         s.date === targetDate &&
@@ -875,7 +904,6 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
 
   const handleOpenMatchModal = () => {
     setMatchError(null);
-    setMatchOverrides({});
     const activeDiscipline = sport || "Football";
     setNewMatchSport(activeDiscipline);
     const targetDate = activeSession?.date || new Date().toISOString().slice(0, 10);
@@ -890,7 +918,7 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
     e.preventDefault();
     setMatchError(null);
 
-    const scoresPayload: { playerId: string; score: number; coachOverride?: boolean }[] = [];
+    const scoresPayload: { playerId: string; score: number }[] = [];
     const eligiblePlayers = players
       .filter(isAthleteAccount)
       .filter(
@@ -899,11 +927,9 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
     for (const p of eligiblePlayers) {
       const pId = p._id?.toString() || "";
       if (selectedPlayers[pId]) {
-        const isOverridden = Boolean(matchOverrides[pId]);
         scoresPayload.push({
           playerId: pId,
           score: matchScores[pId] || 0,
-          ...(isOverridden ? { coachOverride: true } : {}),
         });
       }
     }
@@ -914,7 +940,6 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
     }
 
     try {
-      const activeOverrides = Object.keys(matchOverrides).filter((id) => matchOverrides[id]);
       const res = await fetch("/api/matches", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -924,7 +949,6 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
           opponent: newMatchOpponent.trim() || "Opponent",
           outcome: newMatchOutcome,
           scores: scoresPayload,
-          ...(activeOverrides.length > 0 ? { coachOverrides: activeOverrides } : {}),
         }),
       });
 
@@ -966,11 +990,6 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
 
     const initialSelected: Record<string, boolean> = {};
     const initialScores: Record<string, number> = {};
-    const initialOverrides: Record<string, boolean> = {};
-
-    const existingOverrides = new Set<string>(
-      (match.coachOverrides || []).map((x: any) => x?.toString())
-    );
 
     (match.scores || []).forEach((sc: any) => {
       const pId = sc.playerId?._id
@@ -979,15 +998,11 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
       if (pId) {
         initialSelected[pId] = true;
         initialScores[pId] = sc.score || 0;
-        if (sc.coachOverride === true || existingOverrides.has(pId)) {
-          initialOverrides[pId] = true;
-        }
       }
     });
 
     setEditSelectedPlayers(initialSelected);
     setEditMatchScores(initialScores);
-    setEditMatchOverrides(initialOverrides);
     setEditMatchOpen(true);
   };
 
@@ -997,7 +1012,7 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
     setEditMatchError(null);
     setIsUpdatingMatch(true);
 
-    const scoresPayload: { playerId: string; score: number; coachOverride?: boolean }[] = [];
+    const scoresPayload: { playerId: string; score: number }[] = [];
     const eligiblePlayers = players
       .filter(isAthleteAccount)
       .filter(
@@ -1007,11 +1022,9 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
     for (const p of eligiblePlayers) {
       const pId = p._id?.toString() || "";
       if (editSelectedPlayers[pId]) {
-        const isOverridden = Boolean(editMatchOverrides[pId]);
         scoresPayload.push({
           playerId: pId,
           score: editMatchScores[pId] || 0,
-          ...(isOverridden ? { coachOverride: true } : {}),
         });
       }
     }
@@ -1023,9 +1036,6 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
     }
 
     try {
-      const activeOverrides = Object.keys(editMatchOverrides).filter(
-        (id) => editMatchOverrides[id]
-      );
       const res = await fetch(`/api/matches/${editingMatch._id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -1035,7 +1045,6 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
           opponent: editMatchOpponent.trim() || "Opponent",
           outcome: editMatchOutcome,
           scores: scoresPayload,
-          coachOverrides: activeOverrides,
         }),
       });
 
@@ -1105,6 +1114,230 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
       toast.error(err.message || "Failed to delete match");
     } finally {
       setIsDeletingMatch(false);
+    }
+  };
+
+  // Trial Squad Helpers & Handlers
+  const sportSquads = squads.filter(
+    (s) => (s.sport || "").toLowerCase() === sport.toLowerCase()
+  );
+  const activeSquad =
+    sportSquads.find((s) => s.date === squadDate) || null;
+
+  const refreshSquads = async () => {
+    try {
+      const res = await fetch("/api/squads");
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data)) setSquads(data);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        toast.error(err.error || `Failed to refresh squads (HTTP ${res.status})`);
+      }
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to refresh squads");
+    }
+  };
+
+  const handlePickTrialSquad = async () => {
+    setSquadActionError(null);
+    setSquadBusy(true);
+    try {
+      const res = await fetch("/api/squads", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ date: squadDate, sport }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data.error || `Failed to pick squad (HTTP ${res.status})`;
+        setSquadActionError(msg);
+        toast.error(msg);
+        return;
+      }
+      await refreshSquads();
+      toast.success(`Picked ${sport} Trial Squad for ${squadDate}`);
+    } catch (err: any) {
+      const msg = err?.message || "Failed to pick trial squad";
+      setSquadActionError(msg);
+      toast.error(msg);
+    } finally {
+      setSquadBusy(false);
+    }
+  };
+
+  const handleRepickTop5 = async () => {
+    if (!activeSquad?._id) return;
+    setSquadActionError(null);
+    setSquadBusy(true);
+    try {
+      const res = await fetch(`/api/squads/${activeSquad._id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ autoPick: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data.error || `Failed to re-pick squad (HTTP ${res.status})`;
+        setSquadActionError(msg);
+        toast.error(msg);
+        return;
+      }
+      await refreshSquads();
+      toast.success("Re-picked Top 5 Ready athletes");
+    } catch (err: any) {
+      const msg = err?.message || "Failed to re-pick squad";
+      setSquadActionError(msg);
+      toast.error(msg);
+    } finally {
+      setSquadBusy(false);
+    }
+  };
+
+  const handleLockSquad = async () => {
+    if (!activeSquad?._id || activeSquad.status === "locked") return;
+    setSquadActionError(null);
+    setSquadBusy(true);
+    try {
+      const res = await fetch(`/api/squads/${activeSquad._id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "locked" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data.error || `Failed to lock squad (HTTP ${res.status})`;
+        setSquadActionError(msg);
+        toast.error(msg);
+        return;
+      }
+      await refreshSquads();
+      toast.success(`Trial Squad locked for ${activeSquad.date}`);
+    } catch (err: any) {
+      const msg = err?.message || "Failed to lock squad";
+      setSquadActionError(msg);
+      toast.error(msg);
+    } finally {
+      setSquadBusy(false);
+    }
+  };
+
+  const handleDeleteSquadDraft = async () => {
+    if (!activeSquad?._id || activeSquad.status === "locked") return;
+    setSquadActionError(null);
+    setSquadBusy(true);
+    try {
+      const res = await fetch(`/api/squads/${activeSquad._id}`, {
+        method: "DELETE",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data.error || `Failed to delete draft (HTTP ${res.status})`;
+        setSquadActionError(msg);
+        toast.error(msg);
+        return;
+      }
+      await refreshSquads();
+      toast.success("Trial Squad draft deleted");
+    } catch (err: any) {
+      const msg = err?.message || "Failed to delete draft";
+      setSquadActionError(msg);
+      toast.error(msg);
+    } finally {
+      setSquadBusy(false);
+    }
+  };
+
+  const handleOpenSquadCandidates = async (replacePlayerId: string | null = null) => {
+    if (!activeSquad?._id) return;
+    setReplaceTargetPlayerId(replacePlayerId);
+    setSquadCandidateError(null);
+    setShowAllAthletesInModal(false);
+    setSquadCandidatesOpen(true);
+    setSquadCandidatesLoading(true);
+    try {
+      const res = await fetch(
+        `/api/squads/candidates?sport=${encodeURIComponent(sport)}&date=${encodeURIComponent(squadDate)}&squadId=${encodeURIComponent(activeSquad._id.toString())}`
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data.error || `Failed to load candidates (HTTP ${res.status})`;
+        setSquadCandidateError(msg);
+        toast.error(msg);
+        setSquadCandidatesData(null);
+      } else {
+        setSquadCandidatesData({
+          candidates: Array.isArray(data.candidates) ? data.candidates : [],
+          ineligible: Array.isArray(data.ineligible) ? data.ineligible : [],
+        });
+      }
+    } catch (err: any) {
+      const msg = err?.message || "Failed to load candidates";
+      setSquadCandidateError(msg);
+      toast.error(msg);
+    } finally {
+      setSquadCandidatesLoading(false);
+    }
+  };
+
+  const handleAddOrReplaceSquadPlayer = async (targetPlayerId: string) => {
+    if (!activeSquad?._id) return;
+    setSquadCandidateError(null);
+    setSquadActionError(null);
+    setSquadBusy(true);
+    try {
+      const payload = replaceTargetPlayerId
+        ? { replacePlayer: { removeId: replaceTargetPlayerId, addId: targetPlayerId } }
+        : { addPlayerId: targetPlayerId };
+      const res = await fetch(`/api/squads/${activeSquad._id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data.error || `Refused by server (HTTP ${res.status})`;
+        setSquadCandidateError(msg);
+        toast.error(msg);
+        return;
+      }
+      await refreshSquads();
+      setSquadCandidatesOpen(false);
+      toast.success(replaceTargetPlayerId ? "Player swapped in squad" : "Player added to squad");
+    } catch (err: any) {
+      const msg = err?.message || "Failed to update squad";
+      setSquadCandidateError(msg);
+      toast.error(msg);
+    } finally {
+      setSquadBusy(false);
+    }
+  };
+
+  const handleRemoveSquadPlayer = async (removePlayerId: string) => {
+    if (!activeSquad?._id) return;
+    setSquadActionError(null);
+    setSquadBusy(true);
+    try {
+      const res = await fetch(`/api/squads/${activeSquad._id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ removePlayerId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data.error || `Failed to remove player (HTTP ${res.status})`;
+        setSquadActionError(msg);
+        toast.error(msg);
+        return;
+      }
+      await refreshSquads();
+      toast.success("Player removed from squad");
+    } catch (err: any) {
+      const msg = err?.message || "Failed to remove player";
+      setSquadActionError(msg);
+      toast.error(msg);
+    } finally {
+      setSquadBusy(false);
     }
   };
 
@@ -1514,27 +1747,20 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                   </DropdownMenuTrigger>
                   {renderSessionDropdownContent()}
                 </DropdownMenu>
-                {activeSession && (
+                {activeSession && activeSession.status !== "closed" && (
                   <button
                     type="button"
-                    onClick={
-                      activeSession.status === "closed"
-                        ? () => setUnlockSessionConfirmOpen(true)
-                        : handleLockSession
-                    }
+                    onClick={handleLockSession}
                     className="rounded-lg border border-zinc-700 bg-zinc-900 px-1.5 sm:px-2 py-1 text-[10.5px] sm:text-[11px] font-mono font-medium transition-all cursor-pointer hover:border-zinc-500 hover:bg-zinc-800 text-zinc-200 shrink-0 shadow-xs"
-                    title={
-                      activeSession.status === "closed"
-                        ? "Unlock Session (Reopen for edits)"
-                        : "Lock Session"
-                    }
+                    title="Lock Session"
                   >
-                    {activeSession.status === "closed" ? (
-                      <Unlock className="size-3 text-zinc-300" />
-                    ) : (
-                      <Lock className="size-3" />
-                    )}
+                    <Lock className="size-3" />
                   </button>
+                )}
+                {activeSession && activeSession.status === "closed" && (
+                  <span className="rounded-lg border border-zinc-800 bg-zinc-900/70 px-1.5 sm:px-2 py-1 text-[10px] font-mono text-zinc-500 shrink-0">
+                    Closed · Locked
+                  </span>
                 )}
               </div>
             )}
@@ -1574,6 +1800,13 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                 {sportQualifiedCount}/{filteredReadyResults.length} Ready
               </span>
             )}
+
+            {/* Trial Squad Tab Status */}
+            {activeTab === "squad" && (
+              <span className="text-[11px] font-mono text-zinc-400 shrink-0">
+                {activeSquad ? `${activeSquad.players.length}/5` : "No Squad"}
+              </span>
+            )}
           </div>
         </header>
 
@@ -1589,7 +1822,9 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                 ? "Ready Board"
                 : activeTab === "roster"
                   ? "Roster"
-                  : activeTab}
+                  : activeTab === "squad"
+                    ? "Trial Squad"
+                    : activeTab}
             </span>
           </div>
 
@@ -1634,14 +1869,10 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
             {activeTab === "attendance" && (
               <div className="flex items-center gap-2 shrink-0">
                 {activeSession && activeSession.status === "closed" && (
-                  <button
-                    type="button"
-                    onClick={() => setUnlockSessionConfirmOpen(true)}
-                    className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-mono font-medium text-zinc-200 hover:border-zinc-500 hover:bg-zinc-800 hover:text-white transition-all cursor-pointer whitespace-nowrap shrink-0 shadow-xs"
-                  >
-                    <Unlock className="size-3.5 text-zinc-300" />
-                    Unlock Session
-                  </button>
+                  <span className="flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900/70 px-3 py-1.5 text-xs font-mono text-zinc-400 whitespace-nowrap shrink-0">
+                    <Lock className="size-3.5 text-zinc-500" />
+                    Closed · Locked
+                  </span>
                 )}
                 {activeSession && activeSession.status !== "closed" && (
                   <button
@@ -1653,7 +1884,7 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                     Lock Session
                   </button>
                 )}
-                {activeSession && (
+                {activeSession && activeSession.status !== "closed" && (
                   <button
                     type="button"
                     onClick={() => setDeleteSessionConfirmOpen(true)}
@@ -1708,6 +1939,35 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
 
         {/* Dashboard Main Scrollable Area */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-6xl mx-auto w-full space-y-6 pb-32 lg:pb-8 overflow-x-hidden">
+          {apiError && (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-3 rounded-xl border border-zinc-600 bg-zinc-900/95 px-4 py-3 text-xs font-mono text-zinc-100 shadow-sm"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertCircle className="size-4 shrink-0 text-zinc-300" />
+                <span className="break-words">{apiError}</span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => loadData()}
+                  className="rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 cursor-pointer"
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setApiError(null)}
+                  className="p-1 text-zinc-400 hover:text-zinc-100 cursor-pointer"
+                  aria-label="Dismiss error"
+                >
+                  <X className="size-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* TAB 1: ATTENDANCE */}
           {activeTab === "attendance" && (
             <div className="space-y-5">
@@ -1763,26 +2023,8 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                   <div className="flex items-center gap-2 min-w-0 flex-wrap sm:flex-nowrap">
                     <Lock className="size-3.5 shrink-0 text-zinc-400" />
                     <span className="font-medium break-words leading-relaxed">
-                      Locked Session · Recorded on {activeSession.date} <span className="text-zinc-500 text-[11px]">(Read-only)</span>
+                      Closed · Locked · Recorded on {activeSession.date} <span className="text-zinc-500 text-[11px]">(Read-only)</span>
                     </span>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0 pt-1 sm:pt-0">
-                    <button
-                      type="button"
-                      onClick={() => setUnlockSessionConfirmOpen(true)}
-                      className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs font-sans font-medium text-zinc-200 hover:bg-zinc-700 transition-colors cursor-pointer"
-                    >
-                      <Unlock className="size-3 text-zinc-300" />
-                      <span>Unlock Session</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDeleteSessionConfirmOpen(true)}
-                      className="flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-sans font-medium text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 transition-colors cursor-pointer"
-                    >
-                      <Trash2 className="size-3" />
-                      <span>Delete</span>
-                    </button>
                   </div>
                 </div>
               )}
@@ -2070,17 +2312,11 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                           (pl) => pl._id?.toString() === sc.playerId?.toString()
                         );
                         const name = sc.playerName || p?.name || "Player";
-                        const isOverridden = Boolean(
-                          sc.coachOverride === true ||
-                          (Array.isArray(m.coachOverrides) &&
-                            m.coachOverrides.map((x: any) => x?.toString()).includes(sc.playerId?.toString()))
-                        );
                         return {
                           id: sc.playerId?.toString(),
                           name,
                           imageUrl: p?.imageUrl,
                           score: sc.score || 0,
-                          isOverridden,
                         };
                       });
 
@@ -2209,12 +2445,6 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                                         >
                                           {playerItem.name}
                                         </span>
-                                        {playerItem.isOverridden && (
-                                          <span className="inline-flex items-center gap-0.5 rounded-full border border-zinc-700 bg-zinc-800 px-1.5 sm:px-2 py-0.2 text-[9px] sm:text-[9.5px] font-mono text-zinc-300">
-                                            <Unlock className="size-2 text-zinc-400" />
-                                            Override
-                                          </span>
-                                        )}
                                       </div>
 
                                       <div className="shrink-0 font-mono text-xs">
@@ -2479,6 +2709,14 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                     </strong>{" "}
                     of {filteredReadyResults.length} qualified
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => handleTabChange("squad")}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-100 hover:bg-white px-3 py-1 text-xs font-mono font-semibold text-zinc-950 transition-colors cursor-pointer"
+                  >
+                    <ShieldCheck className="size-3.5" />
+                    <span>Trial Squad</span>
+                  </button>
                 </div>
               </div>
 
@@ -2714,10 +2952,324 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
               )}
             </div>
           )}
+
+          {/* TAB 5: TRIAL SQUAD */}
+          {activeTab === "squad" && (
+            <div className="space-y-6">
+              {/* Header & Date Picker */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-zinc-800/80 pb-4">
+                <div>
+                  <h2 className="text-base sm:text-lg font-semibold tracking-tight text-zinc-100">
+                    {sport} Trial Squad
+                  </h2>
+                  <p className="text-xs font-mono text-zinc-400 mt-0.5">
+                    Select Top 5 Ready athletes ranked by Avg Score (1 squad per sport per day)
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="date"
+                    aria-label="Trial Squad Date"
+                    value={squadDate}
+                    onChange={(e) => {
+                      setSquadDate(e.target.value);
+                      setSquadActionError(null);
+                    }}
+                    className="h-9 rounded-lg border border-zinc-800 bg-zinc-900 px-3 text-xs font-mono text-zinc-100 focus:border-zinc-500 focus:outline-none"
+                  />
+                  {(!activeSquad || activeSquad.status === "open") && (
+                    <button
+                      type="button"
+                      disabled={squadBusy}
+                      onClick={activeSquad ? handleRepickTop5 : handlePickTrialSquad}
+                      className="flex items-center gap-1.5 rounded-lg bg-zinc-100 hover:bg-white px-3 py-2 text-xs font-mono font-semibold text-zinc-950 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {squadBusy && <Loader2 className="size-3.5 animate-spin" />}
+                      <span>{activeSquad ? "Re-pick Top 5" : "Pick Trial Squad"}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Existing Squads Quick Switcher */}
+              {sportSquads.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-500 mr-1">
+                    Existing {sport} Squads:
+                  </span>
+                  {sportSquads.map((sq) => {
+                    const isSelected = sq.date === squadDate;
+                    return (
+                      <button
+                        key={sq._id?.toString() || sq.date}
+                        type="button"
+                        onClick={() => {
+                          setSquadDate(sq.date);
+                          setSquadActionError(null);
+                        }}
+                        className={cn(
+                          "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-mono transition-colors cursor-pointer",
+                          isSelected
+                            ? "border-zinc-100 bg-zinc-100 text-zinc-950 font-semibold"
+                            : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700"
+                        )}
+                      >
+                        <span>{sq.date}</span>
+                        <span className="text-[10px] opacity-75">
+                          ({sq.players.length}/5 · {sq.status === "locked" ? "Locked" : "Open"})
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {squadActionError && (
+                <div
+                  role="alert"
+                  className="flex items-center justify-between gap-2 rounded-xl border border-zinc-600 bg-zinc-900 p-3 text-xs font-mono text-zinc-100"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <AlertCircle className="size-4 shrink-0 text-zinc-300" />
+                    <span className="break-words">{squadActionError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSquadActionError(null)}
+                    className="p-1 text-zinc-400 hover:text-zinc-100 cursor-pointer"
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {!activeSquad ? (
+                <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/20 p-8 text-center space-y-3">
+                  <p className="text-sm font-mono text-zinc-300">
+                    No {sport} Trial Squad for {squadDate}.
+                  </p>
+                  <p className="text-xs text-zinc-500">
+                    Click &ldquo;Pick Trial Squad&rdquo; to auto-select up to 5 Ready athletes ranked by Avg Score.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-5">
+                  {/* Short Squad Banner */}
+                  {activeSquad.isShort && (
+                    <div className="flex items-center justify-between gap-2 rounded-xl border border-zinc-500 bg-zinc-900/90 px-4 py-3 text-xs font-mono text-zinc-100">
+                      <div className="flex items-center gap-2">
+                        <AlertCircle className="size-4 shrink-0 text-zinc-200" />
+                        <span className="font-bold uppercase tracking-wider">
+                          SHORT SQUAD ({activeSquad.players.length}/5)
+                        </span>
+                        <span className="text-zinc-400">
+                          Fewer than 5 eligible Ready athletes available for {sport}.
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Squad Status & Action Bar */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3.5">
+                    <div className="flex items-center gap-2.5 flex-wrap">
+                      <span className="text-sm font-semibold text-zinc-100">
+                        {activeSquad.name || `${sport} Trial Squad`}
+                      </span>
+                      <span
+                        className={cn(
+                          "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-mono",
+                          activeSquad.status === "locked"
+                            ? "border-zinc-700 bg-zinc-800 text-zinc-200 font-semibold"
+                            : "border-zinc-700 bg-zinc-900 text-zinc-300"
+                        )}
+                      >
+                        {activeSquad.status === "locked" ? (
+                          <>
+                            <Lock className="size-3" />
+                            <span>Locked · Permanent</span>
+                          </>
+                        ) : (
+                          <>
+                            <Unlock className="size-3" />
+                            <span>Open Draft</span>
+                          </>
+                        )}
+                      </span>
+                      {activeSquad.isShort && (
+                        <span className="rounded-md border border-zinc-600 bg-zinc-800 px-2 py-0.5 text-[11px] font-mono font-bold text-zinc-100">
+                          SHORT ({activeSquad.players.length}/5)
+                        </span>
+                      )}
+                    </div>
+
+                    {activeSquad.status === "open" && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={squadBusy}
+                          onClick={() => handleOpenSquadCandidates(null)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-mono text-zinc-200 hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
+                        >
+                          <Plus className="size-3.5" />
+                          <span>Change / Add Player</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={squadBusy}
+                          onClick={handleLockSquad}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-100 hover:bg-white px-3 py-1.5 text-xs font-mono font-semibold text-zinc-950 cursor-pointer disabled:opacity-50"
+                        >
+                          <Lock className="size-3.5" />
+                          <span>Lock Squad</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={squadBusy}
+                          onClick={handleDeleteSquadDraft}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs font-mono text-zinc-400 hover:text-zinc-100 hover:border-zinc-700 cursor-pointer disabled:opacity-50"
+                        >
+                          <Trash2 className="size-3.5" />
+                          <span>Delete Draft</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Ordered Squad List (#1..#5) */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between px-1">
+                      <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 font-semibold">
+                        Selected Squad ({activeSquad.players.length}/5)
+                      </span>
+                    </div>
+
+                    {activeSquad.players.length === 0 ? (
+                      <div className="rounded-xl border border-dashed border-zinc-800 p-6 text-center text-xs font-mono text-zinc-500">
+                        No players currently in this squad.
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {activeSquad.players.map((sp, idx) => {
+                          const spId = sp.playerId?.toString() || "";
+                          return (
+                            <div
+                              key={spId}
+                              className="flex items-center justify-between gap-3 rounded-xl border border-zinc-700 bg-zinc-900/60 px-4 py-3"
+                            >
+                              <div className="flex items-center gap-3 min-w-0">
+                                <span className="flex size-7 items-center justify-center rounded-md border border-zinc-700 bg-zinc-950 text-xs font-mono font-bold text-zinc-100 shrink-0">
+                                  #{idx + 1}
+                                </span>
+                                <div className="min-w-0">
+                                  <p className="text-sm font-semibold text-zinc-100 truncate">
+                                    {sp.name}
+                                  </p>
+                                  <p className="text-xs font-mono text-zinc-400">
+                                    {sp.averageScore !== null && sp.averageScore !== undefined
+                                      ? `Avg Score: ${sp.averageScore}`
+                                      : "No score"}{" "}
+                                    · Att {sp.attendancePct}% · {sp.matchCount} matches
+                                  </p>
+                                </div>
+                              </div>
+
+                              {activeSquad.status === "open" && (
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    disabled={squadBusy}
+                                    onClick={() => handleOpenSquadCandidates(spId)}
+                                    className="rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] font-mono text-zinc-200 hover:bg-zinc-700 cursor-pointer disabled:opacity-50"
+                                  >
+                                    Swap
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={squadBusy}
+                                    onClick={() => handleRemoveSquadPlayer(spId)}
+                                    className="rounded-lg border border-zinc-800 bg-zinc-950 p-1.5 text-zinc-400 hover:text-zinc-100 cursor-pointer disabled:opacity-50"
+                                    title="Remove from squad"
+                                  >
+                                    <X className="size-3.5" />
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Out / Reserve Ready Pool */}
+                  {(() => {
+                    const selectedIds = new Set(
+                      activeSquad.players.map((p) => p.playerId?.toString())
+                    );
+                    const outReadyPool = readyResults.filter(
+                      (r) =>
+                        (r.player.sport || "").toLowerCase() === sport.toLowerCase() &&
+                        r.isReady &&
+                        !selectedIds.has(r.player._id?.toString() || "")
+                    );
+                    return (
+                      <div className="space-y-2 pt-2">
+                        <div className="flex items-center gap-2.5 px-1">
+                          <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-500 font-semibold">
+                            OUT · Outside Top 5 ({outReadyPool.length})
+                          </span>
+                          <div className="h-px flex-1 bg-zinc-800/80" />
+                        </div>
+                        {outReadyPool.length === 0 ? (
+                          <p className="text-xs font-mono text-zinc-500 px-1">
+                            No reserve Ready athletes outside the squad.
+                          </p>
+                        ) : (
+                          <div className="space-y-2">
+                            {outReadyPool.map((item) => {
+                              const pId = item.player._id?.toString() || "";
+                              return (
+                                <div
+                                  key={pId}
+                                  className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800/80 bg-zinc-950/60 px-4 py-2.5"
+                                >
+                                  <div className="min-w-0">
+                                    <p className="text-xs font-semibold text-zinc-300 truncate">
+                                      {item.player.name}
+                                    </p>
+                                    <p className="text-[11px] font-mono text-zinc-500">
+                                      {item.averageScore !== null && item.averageScore !== undefined
+                                        ? `Avg Score: ${item.averageScore}`
+                                        : "No score"}{" "}
+                                      · Att {item.attendancePct}% · {item.matchCount} matches
+                                    </p>
+                                  </div>
+                                  {activeSquad.status === "open" && activeSquad.players.length < 5 && (
+                                    <button
+                                      type="button"
+                                      disabled={squadBusy}
+                                      onClick={() => handleAddOrReplaceSquadPlayer(pId)}
+                                      className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-mono text-zinc-200 hover:bg-zinc-800 cursor-pointer shrink-0 disabled:opacity-50"
+                                    >
+                                      + Add
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
+            </div>
+          )}
         </main>
       </div>
 
-      {/* 3. Fixed Mobile Bottom Navigation: 4 First-Class Tabs Without Overflow */}
+      {/* 3. Fixed Mobile Bottom Navigation: 5 First-Class Tabs */}
       <nav
         aria-label="Primary"
         className="lg:hidden fixed inset-x-0 bottom-0 z-40 border-t border-zinc-800/80 bg-zinc-950/95 shadow-lg pb-[env(safe-area-inset-bottom)]"
@@ -2747,6 +3299,11 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                       <>
                         <span className="xs:hidden">Ready</span>
                         <span className="hidden xs:inline">Ready Board</span>
+                      </>
+                    ) : item.id === "squad" ? (
+                      <>
+                        <span className="xs:hidden">Squad</span>
+                        <span className="hidden xs:inline">Trial Squad</span>
                       </>
                     ) : (
                       item.label
@@ -3511,7 +4068,7 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                         <span>Session is currently open</span>
                       </div>
                       <p className="text-[11px] text-zinc-500">
-                        Attendance recorded. Present athletes can be selected, or use coach overrides for absent athletes.
+                        Attendance recorded. Only present athletes can be selected for matches.
                       </p>
                     </div>
                   );
@@ -3531,7 +4088,7 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                       Closed session verified
                     </span>
                     <span className="text-[11px] font-mono text-zinc-500">
-                      {presentCount} present · {absentCount} absent (override available)
+                      {presentCount} present · {absentCount} absent
                     </span>
                   </div>
                 );
@@ -3544,7 +4101,7 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                     Squad Participants & Scores
                   </span>
                   <span className="text-[11px] text-zinc-500 font-mono">
-                    Absent athletes locked unless overridden
+                    Absent athletes ineligible
                   </span>
                 </div>
 
@@ -3563,7 +4120,6 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                         newMatchDate,
                         newMatchSport
                       );
-                      const isOverridden = Boolean(matchOverrides[pId]);
                       const isChecked = selectedPlayers[pId] ?? false;
                       const currentScore = matchScores[pId] || 0;
 
@@ -3572,20 +4128,18 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                           key={pId}
                           className={cn(
                             "flex items-center justify-between rounded-lg border p-3 transition-colors",
-                            isAbsent && !isOverridden
+                            isAbsent
                               ? "border-zinc-800/60 bg-zinc-950/40 opacity-70"
-                              : isOverridden
-                                ? "border-zinc-700 bg-zinc-900/90 shadow-xs"
-                                : isChecked
-                                  ? "border-zinc-700 bg-zinc-900/80"
-                                  : "border-zinc-800 bg-zinc-900/40"
+                              : isChecked
+                                ? "border-zinc-700 bg-zinc-900/80"
+                                : "border-zinc-800 bg-zinc-900/40"
                           )}
                         >
                           <div className="flex items-center gap-3 min-w-0 pr-2">
                             <input
                               type="checkbox"
-                              checked={isChecked && (!isAbsent || isOverridden)}
-                              disabled={isAbsent && !isOverridden}
+                              checked={isChecked && !isAbsent}
+                              disabled={isAbsent}
                               onChange={(e) =>
                                 setSelectedPlayers((prev) => ({
                                   ...prev,
@@ -3598,59 +4152,17 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                               <p
                                 className={cn(
                                   "text-xs font-semibold truncate",
-                                  isAbsent && !isOverridden
-                                    ? "text-zinc-500"
-                                    : "text-zinc-200"
+                                  isAbsent ? "text-zinc-500" : "text-zinc-200"
                                 )}
                               >
                                 {p.name}
                               </p>
-                              {isAbsent && !isOverridden ? (
+                              {isAbsent ? (
                                 <div className="flex items-center gap-2 mt-1">
                                   <span className="flex items-center gap-1 text-[11px] text-zinc-500 font-mono">
                                     <Lock className="size-3" />
                                     Absent
                                   </span>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setMatchOverrides((prev) => ({
-                                        ...prev,
-                                        [pId]: true,
-                                      }));
-                                      setSelectedPlayers((prev) => ({
-                                        ...prev,
-                                        [pId]: true,
-                                      }));
-                                    }}
-                                    className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 text-[10.5px] font-mono text-zinc-300 hover:text-zinc-100 hover:bg-zinc-700 transition-colors cursor-pointer"
-                                  >
-                                    <Unlock className="size-2.5 text-zinc-400" />
-                                    <span>Override</span>
-                                  </button>
-                                </div>
-                              ) : isAbsent && isOverridden ? (
-                                <div className="flex items-center gap-2 mt-1">
-                                  <span className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 text-[10.5px] font-mono text-zinc-200">
-                                    <Unlock className="size-2.5 text-zinc-400" />
-                                    Absent (Overridden)
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setMatchOverrides((prev) => ({
-                                        ...prev,
-                                        [pId]: false,
-                                      }));
-                                      setSelectedPlayers((prev) => ({
-                                        ...prev,
-                                        [pId]: false,
-                                      }));
-                                    }}
-                                    className="text-[10px] font-mono text-zinc-500 hover:text-zinc-300 underline cursor-pointer"
-                                  >
-                                    Cancel override
-                                  </button>
                                 </div>
                               ) : isChecked && currentScore > 0 ? (
                                 <div className="flex items-center gap-1 mt-0.5">
@@ -3683,13 +4195,13 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                             <CossNumberField11
                               value={currentScore}
                               onValueChange={(val) => {
-                                if (isAbsent && !isOverridden) return;
+                                if (isAbsent) return;
                                 setMatchScores((prev) => ({
                                   ...prev,
                                   [pId]: Math.max(0, val),
                                 }));
                               }}
-                              disabled={(isAbsent && !isOverridden) || !isChecked}
+                              disabled={isAbsent || !isChecked}
                               min={0}
                               max={newMatchSport === "Cricket" ? 500 : 99}
                             />
@@ -3725,7 +4237,7 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
               Edit Match Record
             </DialogTitle>
             <DialogDescription className="text-xs text-zinc-400">
-              Modify fixture details, opponent, scores, or apply coach attendance overrides.
+              Modify fixture details, opponent, and player scores.
             </DialogDescription>
           </DialogHeader>
 
@@ -3876,7 +4388,7 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                         <span>Session is currently open</span>
                       </div>
                       <p className="text-[11px] text-zinc-500">
-                        Attendance recorded. Present athletes can be selected, or use coach overrides for absent athletes.
+                        Attendance recorded. Only present athletes can be selected for matches.
                       </p>
                     </div>
                   );
@@ -3896,7 +4408,7 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                       Closed session verified
                     </span>
                     <span className="text-[11px] font-mono text-zinc-500">
-                      {presentCount} present · {absentCount} absent (override available)
+                      {presentCount} present · {absentCount} absent
                     </span>
                   </div>
                 );
@@ -3909,7 +4421,7 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                     Squad Participants & Scores
                   </span>
                   <span className="text-[11px] text-zinc-500 font-mono">
-                    Absent athletes locked unless overridden
+                    Absent athletes ineligible
                   </span>
                 </div>
 
@@ -3928,7 +4440,6 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                         editMatchDate,
                         editMatchSport
                       );
-                      const isOverridden = Boolean(editMatchOverrides[pId]);
                       const isChecked = editSelectedPlayers[pId] ?? false;
                       const currentScore = editMatchScores[pId] || 0;
 
@@ -3937,20 +4448,18 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                           key={pId}
                           className={cn(
                             "flex items-center justify-between rounded-lg border p-3 transition-colors",
-                            isAbsent && !isOverridden
+                            isAbsent
                               ? "border-zinc-800/60 bg-zinc-950/40 opacity-70"
-                              : isOverridden
-                                ? "border-zinc-700 bg-zinc-900/90 shadow-xs"
-                                : isChecked
-                                  ? "border-zinc-700 bg-zinc-900/80"
-                                  : "border-zinc-800 bg-zinc-900/40"
+                              : isChecked
+                                ? "border-zinc-700 bg-zinc-900/80"
+                                : "border-zinc-800 bg-zinc-900/40"
                           )}
                         >
                           <div className="flex items-center gap-3 min-w-0 pr-2">
                             <input
                               type="checkbox"
-                              checked={isChecked && (!isAbsent || isOverridden)}
-                              disabled={isAbsent && !isOverridden}
+                              checked={isChecked && !isAbsent}
+                              disabled={isAbsent}
                               onChange={(e) =>
                                 setEditSelectedPlayers((prev) => ({
                                   ...prev,
@@ -3963,59 +4472,17 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                               <p
                                 className={cn(
                                   "text-xs font-semibold truncate",
-                                  isAbsent && !isOverridden
-                                    ? "text-zinc-500"
-                                    : "text-zinc-200"
+                                  isAbsent ? "text-zinc-500" : "text-zinc-200"
                                 )}
                               >
                                 {p.name}
                               </p>
-                              {isAbsent && !isOverridden ? (
+                              {isAbsent ? (
                                 <div className="flex items-center gap-2 mt-1">
                                   <span className="flex items-center gap-1 text-[11px] text-zinc-500 font-mono">
                                     <Lock className="size-3" />
                                     Absent
                                   </span>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setEditMatchOverrides((prev) => ({
-                                        ...prev,
-                                        [pId]: true,
-                                      }));
-                                      setEditSelectedPlayers((prev) => ({
-                                        ...prev,
-                                        [pId]: true,
-                                      }));
-                                    }}
-                                    className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 text-[10.5px] font-mono text-zinc-300 hover:text-zinc-100 hover:bg-zinc-700 transition-colors cursor-pointer"
-                                  >
-                                    <Unlock className="size-2.5 text-zinc-400" />
-                                    <span>Override</span>
-                                  </button>
-                                </div>
-                              ) : isAbsent && isOverridden ? (
-                                <div className="flex items-center gap-2 mt-1">
-                                  <span className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 text-[10.5px] font-mono text-zinc-200">
-                                    <Unlock className="size-2.5 text-zinc-400" />
-                                    Absent (Overridden)
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setEditMatchOverrides((prev) => ({
-                                        ...prev,
-                                        [pId]: false,
-                                      }));
-                                      setEditSelectedPlayers((prev) => ({
-                                        ...prev,
-                                        [pId]: false,
-                                      }));
-                                    }}
-                                    className="text-[10px] font-mono text-zinc-500 hover:text-zinc-300 underline cursor-pointer"
-                                  >
-                                    Cancel override
-                                  </button>
                                 </div>
                               ) : isChecked && currentScore > 0 ? (
                                 <div className="flex items-center gap-1 mt-0.5">
@@ -4048,13 +4515,13 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
                             <CossNumberField11
                               value={currentScore}
                               onValueChange={(val) => {
-                                if (isAbsent && !isOverridden) return;
+                                if (isAbsent) return;
                                 setEditMatchScores((prev) => ({
                                   ...prev,
                                   [pId]: Math.max(0, val),
                                 }));
                               }}
-                              disabled={(isAbsent && !isOverridden) || !isChecked}
+                              disabled={isAbsent || !isChecked}
                               min={0}
                               max={editMatchSport === "Cricket" ? 500 : 99}
                             />
@@ -4115,39 +4582,126 @@ function CoachMobileShellInner({ defaultTab }: CoachMobileShellProps) {
         </DialogPopup>
       </Dialog>
 
-      {/* Unlock Session Confirmation Dialog */}
-      <Dialog open={unlockSessionConfirmOpen} onOpenChange={setUnlockSessionConfirmOpen}>
-        <DialogPopup className="max-sm:rounded-t-2xl sm:max-w-md bg-zinc-950 border-zinc-800 text-zinc-100 flex flex-col p-6 pb-[max(1.5rem,env(safe-area-inset-bottom,20px))]">
-          <DialogHeader className="p-0">
+      {/* Trial Squad Candidates Modal (Change / Add Player) */}
+      <Dialog open={squadCandidatesOpen} onOpenChange={setSquadCandidatesOpen}>
+        <DialogPopup className="max-sm:h-[85dvh] max-sm:max-h-[85dvh] max-sm:rounded-t-2xl sm:max-w-md bg-zinc-950 border-zinc-800 text-zinc-100 flex flex-col p-0 overflow-hidden">
+          <DialogHeader className="p-6 pb-3 shrink-0 border-b border-zinc-800/60">
             <DialogTitle className="text-base font-semibold text-zinc-100 flex items-center gap-2">
-              <Unlock className="size-4 text-zinc-300" />
-              Confirm Session Unlock
+              <ShieldCheck className="size-4 text-zinc-300" />
+              {replaceTargetPlayerId ? "Swap Squad Player" : "Change / Add Player"}
             </DialogTitle>
-            <DialogDescription className="text-xs text-zinc-400 pt-1">
-              Are you sure you want to unlock the{" "}
-              <strong className="text-zinc-200">{activeSession?.sport}</strong> practice session from{" "}
-              <strong className="text-zinc-200 font-mono">{activeSession?.date}</strong>?
-              This will reopen the attendance roll for edits.
+            <DialogDescription className="text-xs text-zinc-400">
+              Select a Ready {sport} athlete for {squadDate}.
             </DialogDescription>
           </DialogHeader>
-          <DialogFooter variant="bare" className="p-0 mt-6 flex flex-row gap-2 max-sm:pb-0">
-            <DialogClose className="flex-1 rounded-lg border border-zinc-800 bg-zinc-900 py-2.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 transition-colors cursor-pointer text-center">
-              Cancel
-            </DialogClose>
-            <button
-              type="button"
-              disabled={isUnlockingSession}
-              onClick={handleUnlockSession}
-              className="flex-1 rounded-lg bg-zinc-100 py-2.5 text-xs font-semibold text-zinc-950 hover:bg-zinc-200 transition-colors cursor-pointer text-center disabled:opacity-50 flex items-center justify-center gap-1.5"
-            >
-              {isUnlockingSession ? (
-                <Loader2 className="size-3.5 animate-spin" />
-              ) : (
-                <Unlock className="size-3.5 text-zinc-950" />
-              )}
-              <span>Unlock Session</span>
-            </button>
-          </DialogFooter>
+
+          <div className="flex-1 overflow-y-auto px-6 py-4 space-y-4">
+            {squadCandidateError && (
+              <div
+                role="alert"
+                className="flex items-center gap-2 rounded-lg border border-zinc-600 bg-zinc-900 p-3 text-xs font-mono text-zinc-100"
+              >
+                <AlertCircle className="size-4 shrink-0 text-zinc-300" />
+                <span>{squadCandidateError}</span>
+              </div>
+            )}
+
+            <label className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900/50 px-3 py-2 text-xs font-mono text-zinc-300 cursor-pointer">
+              <span>Show all athletes</span>
+              <input
+                type="checkbox"
+                checked={showAllAthletesInModal}
+                onChange={(e) => setShowAllAthletesInModal(e.target.checked)}
+                className="size-4 rounded accent-zinc-100 bg-zinc-900 border-zinc-700 cursor-pointer"
+              />
+            </label>
+
+            {squadCandidatesLoading ? (
+              <div className="flex items-center justify-center py-8 text-xs font-mono text-zinc-400 gap-2">
+                <Loader2 className="size-4 animate-spin" />
+                <span>Loading candidates...</span>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="space-y-2">
+                  <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 block">
+                    Ready Candidates ({squadCandidatesData?.candidates?.length ?? 0})
+                  </span>
+                  {(!squadCandidatesData?.candidates ||
+                    squadCandidatesData.candidates.length === 0) ? (
+                    <p className="text-xs font-mono text-zinc-500">
+                      No additional Ready candidates available.
+                    </p>
+                  ) : (
+                    squadCandidatesData.candidates.map((c: any) => {
+                      const cId = c.playerId?.toString() || "";
+                      return (
+                        <div
+                          key={cId}
+                          className="flex items-center justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-900/60 px-3 py-2.5"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-zinc-100 truncate">
+                              {c.name}
+                            </p>
+                            <p className="text-[11px] font-mono text-zinc-400">
+                              {c.averageScore !== null && c.averageScore !== undefined
+                                ? `Avg Score: ${c.averageScore}`
+                                : "No score"}{" "}
+                              · Att {c.attendancePct}%
+                              {c.conflictSport ? ` · Conflict: ${c.conflictSport}` : ""}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={squadBusy}
+                            onClick={() => handleAddOrReplaceSquadPlayer(cId)}
+                            className="rounded-lg bg-zinc-100 hover:bg-white px-2.5 py-1 text-[11px] font-mono font-semibold text-zinc-950 cursor-pointer shrink-0 disabled:opacity-50"
+                          >
+                            {replaceTargetPlayerId ? "Swap In" : "Add"}
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                {showAllAthletesInModal && (
+                  <div className="space-y-2 pt-2 border-t border-zinc-800">
+                    <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-500 block">
+                      Other / Ineligible Athletes ({squadCandidatesData?.ineligible?.length ?? 0})
+                    </span>
+                    {(squadCandidatesData?.ineligible || []).map((c: any) => {
+                      const cId = c.playerId?.toString() || "";
+                      return (
+                        <div
+                          key={cId}
+                          className="flex items-center justify-between gap-3 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-3 py-2.5"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-zinc-300 truncate">
+                              {c.name}
+                            </p>
+                            <p className="text-[11px] font-mono text-zinc-500">
+                              {c.reason || (c.conflictSport ? `In ${c.conflictSport} squad` : "Not Ready")}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={squadBusy}
+                            onClick={() => handleAddOrReplaceSquadPlayer(cId)}
+                            className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-mono text-zinc-300 hover:bg-zinc-800 cursor-pointer shrink-0 disabled:opacity-50"
+                          >
+                            {replaceTargetPlayerId ? "Swap In" : "Add"}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </DialogPopup>
       </Dialog>
 

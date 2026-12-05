@@ -1,15 +1,44 @@
 import { MongoClient } from "mongodb";
 
-const uri = process.env.MONGODB_URI;
-const options = {
+const baseOptions = {
   maxPoolSize: 10,
-  serverSelectionTimeoutMS: 5000,
-  connectTimeoutMS: 10000,
+  serverSelectionTimeoutMS: 15000,
+  connectTimeoutMS: 15000,
 };
+
+function getClientOptions(uri: string) {
+  return {
+    maxPoolSize: baseOptions.maxPoolSize,
+    ...(uri.includes("serverSelectionTimeoutMS=")
+      ? {}
+      : { serverSelectionTimeoutMS: baseOptions.serverSelectionTimeoutMS }),
+    ...(uri.includes("connectTimeoutMS=")
+      ? {}
+      : { connectTimeoutMS: baseOptions.connectTimeoutMS }),
+  };
+}
 
 let cachedClient: MongoClient | null = null;
 
+export function resetMongoClient(): void {
+  const globalWithMongo = global as typeof globalThis & {
+    _mongoClientPromise?: Promise<MongoClient>;
+    _mongoClient?: MongoClient;
+  };
+
+  if (cachedClient) {
+    cachedClient.close().catch(() => {});
+  } else if (globalWithMongo._mongoClient) {
+    globalWithMongo._mongoClient.close().catch(() => {});
+  }
+
+  cachedClient = null;
+  delete globalWithMongo._mongoClient;
+  delete globalWithMongo._mongoClientPromise;
+}
+
 export async function getMongoClient(): Promise<MongoClient> {
+  const uri = process.env.MONGODB_URI;
   if (!uri) {
     throw new Error('Missing environment variable: "MONGODB_URI"');
   }
@@ -29,7 +58,7 @@ export async function getMongoClient(): Promise<MongoClient> {
   }
 
   if (!globalWithMongo._mongoClientPromise) {
-    const client = new MongoClient(uri, options);
+    const client = new MongoClient(uri, getClientOptions(uri));
     globalWithMongo._mongoClientPromise = client
       .connect()
       .then((connectedClient) => {
@@ -49,7 +78,8 @@ export async function getMongoClient(): Promise<MongoClient> {
   return globalWithMongo._mongoClientPromise;
 }
 
-const clientPromise: Promise<MongoClient> = uri
+const initialUri = process.env.MONGODB_URI;
+const clientPromise: Promise<MongoClient> = initialUri
   ? getMongoClient()
   : Promise.reject(new Error('Missing environment variable: "MONGODB_URI"'));
 

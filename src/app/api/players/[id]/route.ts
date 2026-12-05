@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
 import { getDb } from "@/lib/db";
+import { requireAuth, apiErrorResponse } from "@/lib/api-auth";
+import { canonicalSport } from "@/lib/squads";
 
 function toObjectId(id: string): ObjectId | null {
   try {
@@ -14,8 +16,18 @@ export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAuth(req, ["coach", "player"]);
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
+    if (auth.user.role === "player" && auth.user.playerId !== id) {
+      return NextResponse.json(
+        { error: "Forbidden: players can only access their own profile" },
+        { status: 403 }
+      );
+    }
+
     const objId = toObjectId(id);
     if (!objId) {
       return NextResponse.json({ error: "Invalid player ID" }, { status: 400 });
@@ -35,8 +47,8 @@ export async function GET(
       ...player,
       username: user?.username || player.name.toLowerCase().replace(/\s+/g, "-"),
     });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    return apiErrorResponse(error);
   }
 }
 
@@ -44,6 +56,9 @@ export async function PUT(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAuth(req, ["coach"]);
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
     const objId = toObjectId(id);
@@ -72,7 +87,7 @@ export async function PUT(
       if (typeof sport !== "string" || !sport.trim()) {
         return NextResponse.json({ error: "Sport cannot be empty" }, { status: 400 });
       }
-      updateFields.sport = sport.trim();
+      updateFields.sport = canonicalSport(sport);
     }
     if (imageUrl !== undefined) {
       updateFields.imageUrl = typeof imageUrl === "string" && imageUrl.trim() ? imageUrl.trim() : null;
@@ -113,8 +128,8 @@ export async function PUT(
       ...updatedPlayer,
       username: user?.username || updatedPlayer.name.toLowerCase().replace(/\s+/g, "-"),
     });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    return apiErrorResponse(error);
   }
 }
 
@@ -122,6 +137,9 @@ export async function DELETE(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAuth(req, ["coach"]);
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
     const objId = toObjectId(id);
@@ -147,7 +165,7 @@ export async function DELETE(
       message: "Player and associated user deleted",
       deletedId: id,
     });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    return apiErrorResponse(error);
   }
 }

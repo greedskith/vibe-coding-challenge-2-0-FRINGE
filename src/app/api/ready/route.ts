@@ -1,5 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getDb } from "@/lib/db";
+import { requireAuth, apiErrorResponse } from "@/lib/api-auth";
+import {
+  computePlayerReadiness,
+  computeSportAverageScore,
+  sportsMatch,
+} from "@/lib/squads";
 import { Player, ReadyResult } from "@/lib/types";
 
 export interface EnrichedReadyResult extends ReadyResult {
@@ -25,6 +31,9 @@ export interface EnrichedReadyResult extends ReadyResult {
 export async function GET(req: NextRequest): Promise<NextResponse>;
 export async function GET(): Promise<NextResponse>;
 export async function GET(req?: NextRequest): Promise<NextResponse> {
+  const auth = await requireAuth(req, ["coach", "scout", "player"]);
+  if (!auth.ok) return auth.response;
+
   try {
     let searchParams: URLSearchParams;
     try {
@@ -35,7 +44,25 @@ export async function GET(req?: NextRequest): Promise<NextResponse> {
 
     const filter = searchParams.get("filter"); // e.g. "readyOnly"
     const readyOnlyParam = searchParams.get("readyOnly"); // e.g. "true"
-    const playerId = searchParams.get("playerId");
+    const requestedPlayerId = searchParams.get("playerId");
+
+    // Server-side role scoping
+    let effectivePlayerId = requestedPlayerId;
+    if (auth.user.role === "player") {
+      if (!auth.user.playerId) {
+        return NextResponse.json(
+          { error: "Forbidden: no player profile linked to account" },
+          { status: 403 }
+        );
+      }
+      if (requestedPlayerId && requestedPlayerId.trim() !== auth.user.playerId) {
+        return NextResponse.json(
+          { error: "Forbidden: players can only access their own readiness" },
+          { status: 403 }
+        );
+      }
+      effectivePlayerId = auth.user.playerId;
+    }
 
     const db = await getDb();
     const [players, sessions, matches] = await Promise.all([
@@ -45,72 +72,28 @@ export async function GET(req?: NextRequest): Promise<NextResponse> {
     ]);
 
     const results: ReadyResult[] = (players as unknown as Player[]).map((player) => {
-      const pIdStr = player._id?.toString();
-
-      // Count sessions where this player is enrolled/recorded for their sport
-      const relevantSessions = sessions.filter(
-        (s) => !s.sport || !player.sport || s.sport === player.sport
-      );
-      let sessionsHeld = 0;
-      let sessionsPresent = 0;
-
-      for (const session of relevantSessions) {
-        if (!Array.isArray(session.attendance)) continue;
-        const record = session.attendance.find(
-          (a: any) =>
-            (a.playerId?._id ? a.playerId._id.toString() : a.playerId?.toString()) === pIdStr
-        );
-        if (record) {
-          sessionsHeld++;
-          if (record.status === "present" || record.status === "PRESENT") {
-            sessionsPresent++;
-          }
-        }
-      }
-
-      // If sport sessions exist in the system but player was not explicitly in array, fallback to sport sessions
-      if (sessionsHeld === 0 && relevantSessions.length > 0) {
-        sessionsHeld = relevantSessions.length;
-      }
-
-      const attendancePct =
-        sessionsHeld > 0 ? Math.round((sessionsPresent / sessionsHeld) * 100) : 0;
-
-      // Count matches this player participated in
-      const matchCount = matches.filter(
-        (m) =>
-          Array.isArray(m.scores) &&
-          m.scores.some(
-            (s: any) =>
-              (s.playerId?._id ? s.playerId._id.toString() : s.playerId?.toString()) === pIdStr
-          )
-      ).length;
-
-      // STRICT CHECK 3: Attendance >= 75% AND >= 2 matches
-      const isReady = attendancePct >= 75 && matchCount >= 2;
-
+      const readiness = computePlayerReadiness(player, sessions, matches);
+      const pIdStr = player._id?.toString() || "";
+      const avg = computeSportAverageScore(pIdStr, player.sport || "Football", matches);
       return {
-        player,
-        sessionsHeld,
-        sessionsPresent,
-        attendancePct,
-        matchCount,
-        isReady,
+        ...readiness,
+        averageScore: avg.averageScore,
+        scoredMatchCount: avg.scoredMatchCount,
       };
     });
 
     let filtered: EnrichedReadyResult[] = results;
 
     // CHECK 4: Filter strictly to that player and enrich with attendanceHistory and matchHistory
-    if (playerId) {
-      const pIdTarget = playerId.trim();
+    if (effectivePlayerId) {
+      const pIdTarget = effectivePlayerId.trim();
       filtered = filtered
         .filter((r) => r.player._id?.toString() === pIdTarget)
         .map((r) => {
           const pIdStr = r.player._id?.toString() || pIdTarget;
 
           const relevantSessions = sessions.filter(
-            (s) => !s.sport || !r.player.sport || s.sport === r.player.sport
+            (s) => !s.sport || !r.player.sport || sportsMatch(s.sport, r.player.sport)
           );
 
           let attendanceHistory = relevantSessions
@@ -193,14 +176,16 @@ export async function GET(req?: NextRequest): Promise<NextResponse> {
         });
     }
 
-    // CHECK 4 & R1: readyOnly=true or filter=readyOnly
-    const isReadyOnly = readyOnlyParam === "true" || filter === "readyOnly";
+    // CHECK 4 & R1: readyOnly=true or filter=readyOnly (scouts are always restricted to readyOnly)
+    const isReadyOnly =
+      auth.user.role === "scout" ||
+      (auth.user.role === "coach" && (readyOnlyParam === "true" || filter === "readyOnly"));
     if (isReadyOnly) {
       filtered = filtered.filter((r) => r.isReady);
     }
 
     return NextResponse.json(filtered);
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    return apiErrorResponse(error);
   }
 }

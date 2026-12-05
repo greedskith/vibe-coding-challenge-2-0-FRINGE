@@ -2,12 +2,12 @@
 
 import React, { useState, useEffect } from "react";
 import { signOut, useSession } from "next-auth/react";
-import { LogOut, Trophy, Check, Calendar, Activity } from "lucide-react";
+import { LogOut, Trophy, Check, Calendar, Activity, AlertCircle, ShieldCheck, Lock } from "lucide-react";
 import { CossBadge16 } from "@/components/p-badge-16";
 import { AthleteAvatar } from "@/components/athlete-avatar";
 import { P5ArtBackground } from "@/components/p5-art-background";
 import { Walkthrough, WalkthroughTrigger, PLAYER_STEPS } from "@/components/walkthrough";
-import { ReadyResult } from "@/lib/types";
+import { ReadyResult, PlayerSquadResult } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 interface AttendanceRecord {
@@ -37,6 +37,8 @@ interface EnrichedReadyData extends ReadyResult {
 export default function PlayerPage() {
   const { data: session } = useSession();
   const [playerData, setPlayerData] = useState<EnrichedReadyData | null>(null);
+  const [squadResults, setSquadResults] = useState<PlayerSquadResult[]>([]);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [tourOpen, setTourOpen] = useState(false);
 
   useEffect(() => {
@@ -60,15 +62,37 @@ export default function PlayerPage() {
     const fetchOwnData = async () => {
       try {
         // CHECK 4: Strictly only this player's data
-        const res = await fetch(`/api/ready?playerId=${playerId}`);
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data) && data.length > 0) {
-            setPlayerData(data[0]);
-          }
+        const [readyRes, squadsRes] = await Promise.all([
+          fetch(`/api/ready?playerId=${playerId}`),
+          fetch(`/api/squads?playerId=${playerId}`),
+        ]);
+
+        if (!readyRes.ok || !squadsRes.ok) {
+          const failedRes = !readyRes.ok ? readyRes : squadsRes;
+          let msg = `Failed to load athlete data (HTTP ${failedRes.status})`;
+          try {
+            const errJson = await failedRes.json();
+            if (errJson?.error) msg = errJson.error;
+          } catch {}
+          setErrorBanner(msg);
+        } else {
+          setErrorBanner(null);
         }
-      } catch (err) {
+
+        const [readyData, squadsData] = await Promise.all([
+          readyRes.ok ? readyRes.json().catch(() => null) : null,
+          squadsRes.ok ? squadsRes.json().catch(() => null) : null,
+        ]);
+
+        if (Array.isArray(readyData) && readyData.length > 0) {
+          setPlayerData(readyData[0]);
+        }
+        if (Array.isArray(squadsData)) {
+          setSquadResults(squadsData);
+        }
+      } catch (err: any) {
         console.error("Failed to load player record:", err);
+        setErrorBanner(err?.message || "Failed to load athlete data");
       }
     };
 
@@ -78,6 +102,8 @@ export default function PlayerPage() {
   const isReady = playerData?.isReady ?? false;
   const attendancePct = playerData?.attendancePct ?? 0;
   const matchCount = playerData?.matchCount ?? 0;
+  const averageScore = playerData?.averageScore ?? null;
+  const scoredMatchCount = playerData?.scoredMatchCount ?? 0;
   const sessionsPresent = playerData?.sessionsPresent ?? 0;
   const sessionsHeld = playerData?.sessionsHeld ?? 0;
   const attendanceHistory = playerData?.attendanceHistory ?? [];
@@ -133,6 +159,16 @@ export default function PlayerPage() {
       {/* Main Content Area */}
       <main className="relative z-10 flex-1 px-4 py-6 sm:px-8 sm:py-8">
         <div className="mx-auto max-w-2xl space-y-6">
+          {errorBanner && (
+            <div
+              role="alert"
+              className="flex items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-950/90 px-4 py-3 text-xs font-mono text-zinc-100"
+            >
+              <AlertCircle className="size-4 shrink-0 text-zinc-300" />
+              <span>{errorBanner}</span>
+            </div>
+          )}
+
           {/* Unified High-Taste Athlete Card */}
           <div className="rounded-2xl border border-zinc-800/80 bg-zinc-950/80 p-6 sm:p-7 space-y-6 backdrop-blur-xl shadow-lg ring-1 ring-white/5">
             {/* Header: Avatar, Name, Sport/Age, and Ready Badge */}
@@ -159,8 +195,8 @@ export default function PlayerPage() {
 
             {/* Metrics & Benchmarks Group */}
             <div data-tour="player-benchmarks" className="space-y-4">
-              {/* Metrics Row: Two Crisp Tiles */}
-              <div className="grid grid-cols-2 gap-3">
+              {/* Metrics Row: Three Crisp Tiles */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/60 p-4">
                   <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 block font-semibold">
                     Attendance
@@ -183,6 +219,18 @@ export default function PlayerPage() {
                   </div>
                   <span className="text-[11px] text-zinc-500 block mt-0.5">
                     Target: 2 matches min
+                  </span>
+                </div>
+
+                <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/60 p-4">
+                  <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 block font-semibold">
+                    Avg Score
+                  </span>
+                  <div className="mt-1 text-2xl sm:text-3xl font-bold font-mono tracking-tight text-zinc-100">
+                    {averageScore !== null && averageScore !== undefined ? averageScore : "No score"}
+                  </div>
+                  <span className="text-[11px] text-zinc-500 block mt-0.5">
+                    {scoredMatchCount} scored {scoredMatchCount === 1 ? "match" : "matches"}
                   </span>
                 </div>
               </div>
@@ -213,6 +261,82 @@ export default function PlayerPage() {
                 </div>
               </div>
             </div>
+          </div>
+
+          {/* Trial Squad Result Card (Self-Isolated: zero other players' names/scores) */}
+          <div className="rounded-2xl border border-zinc-800/80 bg-zinc-950/80 p-5 sm:p-6 space-y-4 backdrop-blur-xl shadow-lg ring-1 ring-white/5">
+            <div className="flex items-center justify-between pb-1">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="size-4 text-zinc-300" />
+                <h3 className="text-sm font-semibold tracking-tight text-zinc-100">
+                  Trial Squad Result
+                </h3>
+              </div>
+              <span className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-0.5 text-xs font-mono text-zinc-400">
+                {squadResults.length} {squadResults.length === 1 ? "Squad" : "Squads"}
+              </span>
+            </div>
+
+            {squadResults.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-zinc-800 p-6 text-center">
+                <p className="text-xs font-mono text-zinc-500">
+                  No Trial Squad published for your sport yet
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {squadResults.map((sq) => {
+                  const isIn = sq.status === "in";
+                  return (
+                    <div
+                      key={sq.squadId}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-4"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-mono font-semibold text-zinc-100">
+                            {sq.sport} · {sq.date}
+                          </span>
+                          <span className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] font-mono uppercase text-zinc-300">
+                            {sq.squadStatus === "locked" && <Lock className="size-2.5" />}
+                            {sq.squadStatus}
+                          </span>
+                          {sq.isShort && (
+                            <span className="rounded border border-zinc-600 bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-zinc-200 uppercase">
+                              Short Squad
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] font-mono text-zinc-400">
+                          {sq.name} · Own Avg Score:{" "}
+                          {sq.averageScore !== null && sq.averageScore !== undefined
+                            ? sq.averageScore
+                            : "No score"}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        {isIn && sq.rank !== null && (
+                          <span className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs font-mono font-bold text-zinc-100">
+                            Rank #{sq.rank}
+                          </span>
+                        )}
+                        <span
+                          className={cn(
+                            "rounded-md border px-3 py-1 text-xs font-mono font-bold uppercase",
+                            isIn
+                              ? "border-zinc-100 bg-zinc-100 text-zinc-950"
+                              : "border-zinc-700 bg-zinc-900 text-zinc-400"
+                          )}
+                        >
+                          {isIn ? "IN" : "OUT"}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Personal Attendance History (Hairline List) */}

@@ -11,6 +11,7 @@ interface LocalStore {
   players: any[];
   sessions: any[];
   matches: any[];
+  squads: any[];
 }
 
 function getInitialStore(): LocalStore {
@@ -25,7 +26,44 @@ function getInitialStore(): LocalStore {
     users: SEED_USERS.map((u) => ({ ...u })),
     sessions: [],
     matches: [],
+    squads: [],
   };
+}
+
+function toObjIdIfValid(val: any): any {
+  if (typeof val === "string" && ObjectId.isValid(val)) {
+    try {
+      return new ObjectId(val);
+    } catch {
+      return val;
+    }
+  }
+  return val;
+}
+
+function rehydrateDoc(d: any): any {
+  if (!d || typeof d !== "object") return d;
+  if (d._id) d._id = toObjIdIfValid(d._id);
+  if (d.playerId) d.playerId = toObjIdIfValid(d.playerId);
+  if (Array.isArray(d.attendance)) {
+    d.attendance = d.attendance.map((a: any) => ({
+      ...a,
+      playerId: toObjIdIfValid(a.playerId),
+    }));
+  }
+  if (Array.isArray(d.scores)) {
+    d.scores = d.scores.map((s: any) => ({
+      ...s,
+      playerId: toObjIdIfValid(s.playerId),
+    }));
+  }
+  if (Array.isArray(d.players)) {
+    d.players = d.players.map((p: any) => ({
+      ...p,
+      playerId: toObjIdIfValid(p.playerId),
+    }));
+  }
+  return d;
 }
 
 let memoryStore: LocalStore | null = null;
@@ -37,39 +75,14 @@ function loadStore(): LocalStore {
     if (fs.existsSync(DATA_FILE)) {
       const raw = fs.readFileSync(DATA_FILE, "utf-8");
       const parsed = JSON.parse(raw);
-      // Re-hydrate ObjectIds
-      const rehydrate = (docs: any[]) =>
-        (docs || []).map((d) => {
-          if (d._id && typeof d._id === "string") {
-            try {
-              d._id = new ObjectId(d._id);
-            } catch {}
-          }
-          if (d.playerId && typeof d.playerId === "string") {
-            try {
-              d.playerId = new ObjectId(d.playerId);
-            } catch {}
-          }
-          if (Array.isArray(d.attendance)) {
-            d.attendance = d.attendance.map((a: any) => ({
-              ...a,
-              playerId: typeof a.playerId === "string" ? new ObjectId(a.playerId) : a.playerId,
-            }));
-          }
-          if (Array.isArray(d.scores)) {
-            d.scores = d.scores.map((s: any) => ({
-              ...s,
-              playerId: typeof s.playerId === "string" ? new ObjectId(s.playerId) : s.playerId,
-            }));
-          }
-          return d;
-        });
+      const rehydrate = (docs: any[]) => (docs || []).map((d) => rehydrateDoc(d));
 
       memoryStore = {
         users: rehydrate(parsed.users),
         players: rehydrate(parsed.players),
         sessions: rehydrate(parsed.sessions),
         matches: rehydrate(parsed.matches),
+        squads: rehydrate(parsed.squads),
       };
       return memoryStore;
     }
@@ -94,6 +107,51 @@ function saveStore() {
   }
 }
 
+function matchValue(actual: any, expected: any): boolean {
+  if (expected instanceof RegExp) {
+    return typeof actual === "string" && expected.test(actual);
+  }
+  if (expected && typeof expected === "object" && !Array.isArray(expected) && !(expected instanceof ObjectId)) {
+    if ("$in" in expected && Array.isArray(expected.$in)) {
+      return expected.$in.some((item: any) => {
+        if (actual instanceof ObjectId || item instanceof ObjectId) {
+          return actual?.toString() === item?.toString();
+        }
+        return actual === item;
+      });
+    }
+    if ("$nin" in expected && Array.isArray(expected.$nin)) {
+      return !expected.$nin.some((item: any) => {
+        if (actual instanceof ObjectId || item instanceof ObjectId) {
+          return actual?.toString() === item?.toString();
+        }
+        return actual === item;
+      });
+    }
+    if ("$ne" in expected) {
+      const neVal = expected.$ne;
+      if (actual instanceof ObjectId || neVal instanceof ObjectId) {
+        return actual?.toString() !== neVal?.toString();
+      }
+      return actual !== neVal;
+    }
+    if ("$exists" in expected) {
+      return (actual !== undefined) === Boolean(expected.$exists);
+    }
+    if ("$regex" in expected) {
+      const reg =
+        expected.$regex instanceof RegExp
+          ? expected.$regex
+          : new RegExp(expected.$regex, expected.$options);
+      return typeof actual === "string" && reg.test(actual);
+    }
+  }
+  if (actual instanceof ObjectId || expected instanceof ObjectId) {
+    return actual?.toString() === expected?.toString();
+  }
+  return actual === expected;
+}
+
 function matchDoc(doc: any, query: any): boolean {
   if (!query || Object.keys(query).length === 0) return true;
 
@@ -102,40 +160,36 @@ function matchDoc(doc: any, query: any): boolean {
       if (!expected.some((subQuery) => matchDoc(doc, subQuery))) return false;
       continue;
     }
+    if (key === "$and" && Array.isArray(expected)) {
+      if (!expected.every((subQuery) => matchDoc(doc, subQuery))) return false;
+      continue;
+    }
+
+    if (key.includes(".")) {
+      const parts = key.split(".");
+      let current: any = doc;
+      let matched = false;
+
+      const checkPath = (obj: any, idx: number): boolean => {
+        if (obj === undefined || obj === null) return false;
+        if (Array.isArray(obj)) {
+          return obj.some((item) => checkPath(item, idx));
+        }
+        if (idx === parts.length) {
+          return matchValue(obj, expected);
+        }
+        return checkPath(obj[parts[idx]], idx + 1);
+      };
+
+      matched = checkPath(current, 0);
+      if (!matched) return false;
+      continue;
+    }
 
     const actual = doc[key];
-
-    if (expected instanceof RegExp) {
-      if (typeof actual !== "string" || !expected.test(actual)) return false;
-    } else if (expected && typeof expected === "object" && "$in" in expected && Array.isArray(expected.$in)) {
-      const inList = expected.$in;
-      const matched = inList.some((item: any) => {
-        if (actual instanceof ObjectId || item instanceof ObjectId) {
-          return actual?.toString() === item?.toString();
-        }
-        return actual === item;
-      });
-      if (!matched) return false;
-    } else if (expected && typeof expected === "object" && "$nin" in expected && Array.isArray(expected.$nin)) {
-      const ninList = expected.$nin;
-      const matched = ninList.some((item: any) => {
-        if (actual instanceof ObjectId || item instanceof ObjectId) {
-          return actual?.toString() === item?.toString();
-        }
-        return actual === item;
-      });
-      if (matched) return false;
-    } else if (expected && typeof expected === "object" && "$exists" in expected) {
-      const exists = Boolean(expected.$exists);
-      const actualExists = actual !== undefined;
-      if (actualExists !== exists) return false;
-    } else if (expected && typeof expected === "object" && "$regex" in expected) {
-      const exp = expected as any;
-      const reg = exp.$regex instanceof RegExp ? exp.$regex : new RegExp(exp.$regex, exp.$options);
-      if (typeof actual !== "string" || !reg.test(actual)) return false;
-    } else if (actual instanceof ObjectId || expected instanceof ObjectId) {
-      if (actual?.toString() !== expected?.toString()) return false;
-    } else if (actual !== expected) {
+    if (Array.isArray(actual) && !Array.isArray(expected)) {
+      if (!actual.some((item) => matchValue(item, expected))) return false;
+    } else if (!matchValue(actual, expected)) {
       return false;
     }
   }
@@ -178,23 +232,7 @@ export class LocalCollection {
         return this;
       },
       async toArray() {
-        return JSON.parse(JSON.stringify(sortedDocs)).map((d: any) => {
-          if (d._id) d._id = new ObjectId(d._id);
-          if (d.playerId) d.playerId = new ObjectId(d.playerId);
-          if (Array.isArray(d.attendance)) {
-            d.attendance = d.attendance.map((a: any) => ({
-              ...a,
-              playerId: new ObjectId(a.playerId),
-            }));
-          }
-          if (Array.isArray(d.scores)) {
-            d.scores = d.scores.map((s: any) => ({
-              ...s,
-              playerId: new ObjectId(s.playerId),
-            }));
-          }
-          return d;
-        });
+        return JSON.parse(JSON.stringify(sortedDocs)).map((d: any) => rehydrateDoc(d));
       },
     };
   }
@@ -202,22 +240,7 @@ export class LocalCollection {
   async findOne(query: any = {}) {
     const doc = this.getDocs().find((d) => matchDoc(d, query));
     if (!doc) return null;
-    const cloned = JSON.parse(JSON.stringify(doc));
-    if (cloned._id) cloned._id = new ObjectId(cloned._id);
-    if (cloned.playerId) cloned.playerId = new ObjectId(cloned.playerId);
-    if (Array.isArray(cloned.attendance)) {
-      cloned.attendance = cloned.attendance.map((a: any) => ({
-        ...a,
-        playerId: new ObjectId(a.playerId),
-      }));
-    }
-    if (Array.isArray(cloned.scores)) {
-      cloned.scores = cloned.scores.map((s: any) => ({
-        ...s,
-        playerId: new ObjectId(s.playerId),
-      }));
-    }
-    return cloned;
+    return rehydrateDoc(JSON.parse(JSON.stringify(doc)));
   }
 
   async insertOne(doc: any) {

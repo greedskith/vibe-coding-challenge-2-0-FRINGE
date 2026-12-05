@@ -1,10 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getDb } from "@/lib/db";
+import { requireAuth, apiErrorResponse } from "@/lib/api-auth";
+import { canonicalSport, escapeRegex } from "@/lib/squads";
 import { ObjectId } from "mongodb";
 
 export async function GET(req: NextRequest): Promise<NextResponse>;
 export async function GET(): Promise<NextResponse>;
 export async function GET(req?: NextRequest): Promise<NextResponse> {
+  const auth = await requireAuth(req, ["coach"]);
+  if (!auth.ok) return auth.response;
+
   try {
     const db = await getDb();
     const query: any = {};
@@ -20,7 +25,7 @@ export async function GET(req?: NextRequest): Promise<NextResponse> {
         query.date = dateParam.trim();
       }
       if (sportParam) {
-        query.sport = { $regex: new RegExp(`^${sportParam.trim()}$`, "i") };
+        query.sport = { $regex: new RegExp(`^${escapeRegex(sportParam.trim())}$`, "i") };
       }
       if (statusParam) {
         query.status = statusParam.trim();
@@ -85,12 +90,15 @@ export async function GET(req?: NextRequest): Promise<NextResponse> {
     }
 
     return NextResponse.json(sessions);
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    return apiErrorResponse(error);
   }
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await requireAuth(req, ["coach"]);
+  if (!auth.ok) return auth.response;
+
   try {
     const body = await req.json();
     const { date, sport } = body;
@@ -99,16 +107,16 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Session date is required" }, { status: 400 });
     }
 
-    const sessionSport = (sport || "Football").trim();
+    const sessionSport = canonicalSport(sport || "Football");
     const db = await getDb();
 
-    // Check if session already exists for this date and sport
-    const existing = await db.collection("sessions").findOne({ date, sport: sessionSport });
+    // Check if session already exists for this date and sport (case-insensitive)
+    // Closed sessions stay permanently closed — never silently reopen
+    const existing = await db.collection("sessions").findOne({
+      date: date.trim(),
+      sport: { $regex: new RegExp(`^${escapeRegex(sessionSport)}$`, "i") },
+    });
     if (existing) {
-      if (existing.status === "closed") {
-        await db.collection("sessions").updateOne({ _id: existing._id }, { $set: { status: "open" } });
-        existing.status = "open";
-      }
       if (Array.isArray(existing.attendance) && existing.attendance.length > 0) {
         const playerIds: (ObjectId | string)[] = [];
         const seenIds = new Set<string>();
@@ -151,7 +159,10 @@ export async function POST(req: NextRequest) {
     }
 
     // Load players to pre-fill attendance list
-    let targetPlayers = await db.collection("players").find({ sport: sessionSport }).toArray();
+    let targetPlayers = await db
+      .collection("players")
+      .find({ sport: { $regex: new RegExp(`^${escapeRegex(sessionSport)}$`, "i") } })
+      .toArray();
     if (targetPlayers.length === 0) {
       targetPlayers = await db.collection("players").find().toArray();
     }
@@ -163,7 +174,7 @@ export async function POST(req: NextRequest) {
     }));
 
     const sessionDoc = {
-      date,
+      date: date.trim(),
       sport: sessionSport,
       status: "open" as const,
       attendance,
@@ -171,7 +182,7 @@ export async function POST(req: NextRequest) {
 
     const res = await db.collection("sessions").insertOne(sessionDoc);
     return NextResponse.json({ ...sessionDoc, _id: res.insertedId }, { status: 201 });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    return apiErrorResponse(error);
   }
 }

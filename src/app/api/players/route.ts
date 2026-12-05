@@ -1,12 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getDb } from "@/lib/db";
+import { requireAuth, apiErrorResponse } from "@/lib/api-auth";
+import { canonicalSport, escapeRegex } from "@/lib/squads";
 import bcrypt from "bcryptjs";
 
 export async function GET(req: NextRequest) {
+  const auth = await requireAuth(req, ["coach"]);
+  if (!auth.ok) return auth.response;
+
   try {
     const db = await getDb();
     const sport = req?.url ? new URL(req.url).searchParams.get("sport") : null;
-    const query = sport ? { sport } : {};
+    const query = sport
+      ? { sport: { $regex: new RegExp(`^${escapeRegex(sport.trim())}$`, "i") } }
+      : {};
 
     const players = await db.collection("players").find(query).sort({ name: 1 }).toArray();
     const users = await db.collection("users").find({ role: "player" }).toArray();
@@ -24,12 +31,15 @@ export async function GET(req: NextRequest) {
     }));
 
     return NextResponse.json(enhancedPlayers);
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    return apiErrorResponse(error);
   }
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await requireAuth(req, ["coach"]);
+  if (!auth.ok) return auth.response;
+
   try {
     const body = await req.json();
     const { name, age, sport, password, imageUrl } = body;
@@ -44,7 +54,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Valid age is required" }, { status: 400 });
     }
 
-    const selectedSport = (sport || "cricket").trim();
+    const selectedSport = canonicalSport(sport || "Cricket");
     const db = await getDb();
 
     // 1. Insert into `players` → get insertedId
@@ -110,7 +120,7 @@ export async function POST(req: NextRequest) {
       },
       { status: 201 }
     );
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    return apiErrorResponse(error);
   }
 }

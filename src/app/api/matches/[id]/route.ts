@@ -1,11 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getDb } from "@/lib/db";
+import { requireAuth, apiErrorResponse } from "@/lib/api-auth";
+import { canonicalSport, escapeRegex } from "@/lib/squads";
 import { ObjectId } from "mongodb";
 
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAuth(req, ["coach"]);
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
     const db = await getDb();
@@ -49,8 +54,8 @@ export async function GET(
     }
 
     return NextResponse.json(match);
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    return apiErrorResponse(error);
   }
 }
 
@@ -58,6 +63,9 @@ export async function PATCH(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAuth(req, ["coach"]);
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
     const db = await getDb();
@@ -72,10 +80,10 @@ export async function PATCH(
     }
 
     const body = await req.json();
-    const { date, sport, opponent, scores, outcome, coachOverrides } = body;
+    const { date, sport, opponent, scores, outcome } = body;
 
     const effectiveDate = (date !== undefined ? date : existing.date)?.trim();
-    const effectiveSport = (sport !== undefined ? sport : existing.sport || "Football")?.trim();
+    const effectiveSport = canonicalSport(sport !== undefined ? sport : existing.sport || "Football");
 
     if (date !== undefined && (!date || typeof date !== "string" || !date.trim())) {
       return NextResponse.json({ error: "Match date cannot be empty" }, { status: 400 });
@@ -101,11 +109,11 @@ export async function PATCH(
 
     const scoresToValidate = scores !== undefined ? scores : existing.scores;
 
-    // Validate attendance eligibility against session
+    // Validate attendance eligibility against session (no coach override allowed)
     if (scoresToValidate && Array.isArray(scoresToValidate)) {
       let session = await db.collection("sessions").findOne({
         date: effectiveDate,
-        sport: { $regex: new RegExp(`^${effectiveSport}$`, "i") },
+        sport: { $regex: new RegExp(`^${escapeRegex(effectiveSport)}$`, "i") },
       });
       if (!session) {
         session = await db.collection("sessions").findOne({
@@ -117,19 +125,6 @@ export async function PATCH(
       if (session && Array.isArray(session.attendance)) {
         for (const entry of scoresToValidate) {
           const pIdStr = entry.playerId.toString();
-
-          const isOverridden = Boolean(
-            entry.coachOverride === true ||
-            (Array.isArray(coachOverrides) &&
-              coachOverrides.map((x: any) => x?.toString()).includes(pIdStr)) ||
-            (coachOverrides === undefined &&
-              Array.isArray(existing.coachOverrides) &&
-              existing.coachOverrides.map((x: any) => x?.toString()).includes(pIdStr))
-          );
-
-          if (isOverridden) {
-            continue;
-          }
 
           const record = session.attendance.find(
             (a: any) =>
@@ -166,15 +161,7 @@ export async function PATCH(
       updateFields.scores = scores.map((s: any) => ({
         playerId: new ObjectId(s.playerId),
         score: Math.max(0, Number(s.score) || 0),
-        ...(s.coachOverride === true ||
-        (Array.isArray(coachOverrides) &&
-          coachOverrides.map((x: any) => x?.toString()).includes(s.playerId.toString()))
-          ? { coachOverride: true }
-          : {}),
       }));
-    }
-    if (coachOverrides !== undefined && Array.isArray(coachOverrides)) {
-      updateFields.coachOverrides = coachOverrides;
     }
 
     if (Object.keys(updateFields).length > 0) {
@@ -219,8 +206,8 @@ export async function PATCH(
     }
 
     return NextResponse.json(updated);
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    return apiErrorResponse(error);
   }
 }
 
@@ -230,6 +217,9 @@ export async function DELETE(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAuth(req, ["coach"]);
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
     const db = await getDb();
@@ -244,7 +234,7 @@ export async function DELETE(
     }
 
     return NextResponse.json({ success: true, deletedId: id });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    return apiErrorResponse(error);
   }
 }

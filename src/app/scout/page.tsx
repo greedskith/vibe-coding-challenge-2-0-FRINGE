@@ -2,15 +2,17 @@
 
 import React, { useState, useEffect } from "react";
 import { signOut } from "next-auth/react";
-import { LogOut, Trophy, Check, ShieldAlert } from "lucide-react";
+import { LogOut, Trophy, Check, ShieldAlert, AlertCircle, Lock, ShieldCheck } from "lucide-react";
 import { CossBadge16 } from "@/components/p-badge-16";
 import { AthleteAvatar } from "@/components/athlete-avatar";
 import { P5ArtBackground } from "@/components/p5-art-background";
 import { Walkthrough, WalkthroughTrigger, SCOUT_STEPS } from "@/components/walkthrough";
-import { ReadyResult } from "@/lib/types";
+import { ReadyResult, TrialSquad } from "@/lib/types";
 
 export default function ScoutPage() {
   const [candidates, setCandidates] = useState<ReadyResult[]>([]);
+  const [squads, setSquads] = useState<TrialSquad[]>([]);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [tourOpen, setTourOpen] = useState(false);
 
   useEffect(() => {
@@ -28,22 +30,46 @@ export default function ScoutPage() {
   useEffect(() => {
     let ignore = false;
 
-    const fetchReadyPlayers = async () => {
+    const fetchScoutData = async () => {
       try {
         // CHECK 4: Filter strictly readyOnly
-        const res = await fetch("/api/ready?filter=readyOnly");
-        if (res.ok) {
-          const data = await res.json();
-          if (!ignore && Array.isArray(data)) {
-            setCandidates(data);
-          }
+        const [readyRes, squadsRes] = await Promise.all([
+          fetch("/api/ready?filter=readyOnly"),
+          fetch("/api/squads?readyOnly=true"),
+        ]);
+
+        if (!readyRes.ok || !squadsRes.ok) {
+          const failedRes = !readyRes.ok ? readyRes : squadsRes;
+          let msg = `Failed to load scout data (HTTP ${failedRes.status})`;
+          try {
+            const errJson = await failedRes.json();
+            if (errJson?.error) msg = errJson.error;
+          } catch {}
+          if (!ignore) setErrorBanner(msg);
+        } else if (!ignore) {
+          setErrorBanner(null);
         }
-      } catch (err) {
-        console.error("Failed to fetch scout candidates:", err);
+
+        const [readyData, squadsData] = await Promise.all([
+          readyRes.ok ? readyRes.json().catch(() => null) : null,
+          squadsRes.ok ? squadsRes.json().catch(() => null) : null,
+        ]);
+
+        if (!ignore && Array.isArray(readyData)) {
+          setCandidates(readyData);
+        }
+        if (!ignore && Array.isArray(squadsData)) {
+          setSquads(squadsData);
+        }
+      } catch (err: any) {
+        console.error("Failed to fetch scout data:", err);
+        if (!ignore) {
+          setErrorBanner(err?.message || "Failed to load scout data");
+        }
       }
     };
 
-    fetchReadyPlayers();
+    fetchScoutData();
 
     return () => {
       ignore = true;
@@ -98,6 +124,90 @@ export default function ScoutPage() {
       {/* Main Content Area */}
       <main className="relative z-10 flex-1 px-4 py-6 sm:px-8 sm:py-8">
         <div className="mx-auto max-w-6xl space-y-6">
+          {errorBanner && (
+            <div
+              role="alert"
+              className="flex items-center gap-2 rounded-md border-2 border-zinc-600 bg-zinc-950 px-4 py-3 text-xs font-mono text-zinc-100"
+            >
+              <AlertCircle className="size-4 shrink-0 text-zinc-300" />
+              <span>{errorBanner}</span>
+            </div>
+          )}
+
+          {/* Trial Squads Section */}
+          <section className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base sm:text-lg font-black tracking-tight text-zinc-100 uppercase font-mono flex items-center gap-2">
+                <ShieldCheck className="size-4 text-zinc-200" />
+                <span>Trial Squads</span>
+              </h2>
+              <span className="rounded-sm border border-zinc-700 bg-zinc-900 px-2.5 py-0.5 text-xs font-mono text-zinc-300">
+                {squads.length} {squads.length === 1 ? "Squad" : "Squads"}
+              </span>
+            </div>
+
+            {squads.length === 0 ? (
+              <div className="rounded-md border-2 border-dashed border-zinc-800 bg-zinc-950/90 p-6 text-center text-xs font-mono text-zinc-400">
+                No Trial Squads published yet
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {squads.map((sq) => (
+                  <div
+                    key={sq._id?.toString() || `${sq.sport}-${sq.date}`}
+                    className="rounded-md border-2 border-zinc-700 bg-zinc-950 p-4 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2.5">
+                      <div>
+                        <h3 className="text-sm font-bold font-mono uppercase text-zinc-100">
+                          {sq.sport} · {sq.date}
+                        </h3>
+                        <p className="text-[11px] font-mono text-zinc-400">
+                          {sq.name || `${sq.sport} Trial Squad`}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {sq.isShort && (
+                          <span className="rounded-sm border border-zinc-500 bg-zinc-900 px-2 py-0.5 text-[10px] font-mono font-bold text-zinc-100 uppercase">
+                            Short ({sq.players.length}/5)
+                          </span>
+                        )}
+                        <span className="inline-flex items-center gap-1 rounded-sm border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] font-mono uppercase text-zinc-200">
+                          {sq.status === "locked" && <Lock className="size-2.5" />}
+                          {sq.status === "locked" ? "Locked" : "Open"}
+                        </span>
+                      </div>
+                    </div>
+
+                    {sq.players.length === 0 ? (
+                      <p className="text-xs font-mono text-zinc-500">
+                        No Ready members in this squad
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {sq.players.map((sp, idx) => (
+                          <div
+                            key={sp.playerId?.toString() || idx}
+                            className="flex items-center justify-between rounded-sm border border-zinc-800 bg-zinc-900/60 px-3 py-1.5 text-xs font-mono"
+                          >
+                            <span className="text-zinc-100 font-semibold truncate">
+                              #{idx + 1} {sp.name}
+                            </span>
+                            <span className="text-zinc-300 shrink-0 ml-2">
+                              {sp.averageScore !== null && sp.averageScore !== undefined
+                                ? `Avg Score: ${sp.averageScore}`
+                                : "No score"}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
           {/* Header & Overview */}
           <div data-tour="scout-header" className="flex items-center justify-between">
             <h1 className="text-xl sm:text-2xl font-black tracking-tight text-zinc-100 uppercase font-mono">
@@ -181,10 +291,16 @@ export default function ScoutPage() {
                     </div>
 
                     {/* Criteria Footer */}
-                    <div className="flex items-center justify-between pt-2 border-t-2 border-zinc-800 text-xs font-mono">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t-2 border-zinc-800 text-xs font-mono">
                       <span className="inline-flex items-center gap-1.5 text-zinc-200 font-semibold">
                         <Trophy className="size-3.5 text-zinc-300" />
                         {item.matchCount} {item.matchCount === 1 ? "Match" : "Matches"}
+                      </span>
+
+                      <span className="text-zinc-300">
+                        {item.averageScore !== null && item.averageScore !== undefined
+                          ? `Avg Score: ${item.averageScore}`
+                          : "No score"}
                       </span>
 
                       <span className="text-zinc-100 font-bold flex items-center gap-1">

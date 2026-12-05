@@ -1,8 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getDb } from "@/lib/db";
+import { requireAuth, apiErrorResponse } from "@/lib/api-auth";
+import { canonicalSport, escapeRegex } from "@/lib/squads";
 import { ObjectId } from "mongodb";
 
 export async function GET(req: NextRequest) {
+  const auth = await requireAuth(req, ["coach"]);
+  if (!auth.ok) return auth.response;
+
   try {
     const db = await getDb();
     const query: any = {};
@@ -12,7 +17,7 @@ export async function GET(req: NextRequest) {
       const sportParam = searchParams.get("sport");
       const dateParam = searchParams.get("date");
       if (sportParam) {
-        query.sport = { $regex: new RegExp(`^${sportParam.trim()}$`, "i") };
+        query.sport = { $regex: new RegExp(`^${escapeRegex(sportParam.trim())}$`, "i") };
       }
       if (dateParam) {
         query.date = dateParam.trim();
@@ -60,12 +65,15 @@ export async function GET(req: NextRequest) {
     }
 
     return NextResponse.json(matches);
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    return apiErrorResponse(error);
   }
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await requireAuth(req, ["coach"]);
+  if (!auth.ok) return auth.response;
+
   try {
     const body = await req.json();
     const { date, sport, opponent, scores, outcome } = body;
@@ -92,12 +100,12 @@ export async function POST(req: NextRequest) {
 
     const db = await getDb();
 
-    // STRICT CHECK 2: Verify attendance on this match date
+    // STRICT CHECK 2: Verify attendance on this match date (no coach override allowed)
     // Match sport-specific session first, falling back only to legacy sessions without a sport field
-    const matchSport = (sport || "Football").trim();
+    const matchSport = canonicalSport(sport || "Football");
     let session = await db.collection("sessions").findOne({
       date: date.trim(),
-      sport: { $regex: new RegExp(`^${matchSport}$`, "i") },
+      sport: { $regex: new RegExp(`^${escapeRegex(matchSport)}$`, "i") },
     });
     if (!session) {
       session = await db.collection("sessions").findOne({
@@ -109,16 +117,6 @@ export async function POST(req: NextRequest) {
     if (session && Array.isArray(session.attendance)) {
       for (const entry of scores) {
         const pIdStr = entry.playerId.toString();
-
-        const isOverridden = Boolean(
-          entry.coachOverride === true ||
-          (Array.isArray(body.coachOverrides) &&
-            body.coachOverrides.map((id: any) => id?.toString()).includes(pIdStr))
-        );
-
-        if (isOverridden) {
-          continue;
-        }
 
         const record = session.attendance.find(
           (a: any) =>
@@ -150,17 +148,8 @@ export async function POST(req: NextRequest) {
       scores: scores.map((s: any) => ({
         playerId: new ObjectId(s.playerId),
         score: Math.max(0, Number(s.score) || 0),
-        ...(s.coachOverride === true ||
-        (Array.isArray(body.coachOverrides) &&
-          body.coachOverrides.map((id: any) => id?.toString()).includes(s.playerId.toString()))
-          ? { coachOverride: true }
-          : {}),
       })),
     };
-
-    if (Array.isArray(body.coachOverrides) && body.coachOverrides.length > 0) {
-      matchDoc.coachOverrides = body.coachOverrides;
-    }
 
     if (outcome && ["win", "draw", "loss"].includes(outcome.toLowerCase())) {
       matchDoc.outcome = outcome.toLowerCase();
@@ -168,7 +157,7 @@ export async function POST(req: NextRequest) {
 
     const res = await db.collection("matches").insertOne(matchDoc);
     return NextResponse.json({ ...matchDoc, _id: res.insertedId }, { status: 201 });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    return apiErrorResponse(error);
   }
 }

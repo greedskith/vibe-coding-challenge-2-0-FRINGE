@@ -1,11 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getDb } from "@/lib/db";
+import { requireAuth, apiErrorResponse } from "@/lib/api-auth";
+import { canonicalSport } from "@/lib/squads";
 import { ObjectId } from "mongodb";
 
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAuth(req, ["coach"]);
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
     const db = await getDb();
@@ -61,8 +66,8 @@ export async function GET(
     }
 
     return NextResponse.json(session);
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    return apiErrorResponse(error);
   }
 }
 
@@ -70,6 +75,9 @@ export async function PATCH(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAuth(req, ["coach"]);
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
     const body = await req.json();
@@ -87,16 +95,11 @@ export async function PATCH(
       return NextResponse.json({ error: "Session not found" }, { status: 404 });
     }
 
-    const isReopening = body.status === "open";
-
-    // Guard: closed sessions are locked unless reopening
-    if (session.status === "closed" && !isReopening) {
+    // Guard: closed sessions are permanently locked — cannot modify or reopen
+    if (session.status === "closed") {
       return NextResponse.json(
         {
-          error:
-            body.status === "closed"
-              ? "Session is already closed"
-              : "Session is locked. Cannot modify attendance.",
+          error: "Session is closed and locked. Cannot modify or reopen a closed session.",
         },
         { status: 400 }
       );
@@ -113,7 +116,7 @@ export async function PATCH(
     }
 
     if (body.sport && typeof body.sport === "string" && body.sport.trim()) {
-      updateFields.sport = body.sport.trim();
+      updateFields.sport = canonicalSport(body.sport);
     }
 
     let updatedAttendance = Array.isArray(session.attendance) ? [...session.attendance] : [];
@@ -176,8 +179,8 @@ export async function PATCH(
     }
 
     return NextResponse.json(updated);
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    return apiErrorResponse(error);
   }
 }
 
@@ -187,6 +190,9 @@ export async function DELETE(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireAuth(req, ["coach"]);
+  if (!auth.ok) return auth.response;
+
   try {
     const { id } = await params;
     const db = await getDb();
@@ -198,13 +204,25 @@ export async function DELETE(
       return NextResponse.json({ error: "Invalid session ID format" }, { status: 400 });
     }
 
+    const session = await db.collection("sessions").findOne({ _id: sessionObjectId });
+    if (!session) {
+      return NextResponse.json({ error: "Session not found" }, { status: 404 });
+    }
+
+    if (session.status === "closed") {
+      return NextResponse.json(
+        { error: "Session is closed and locked. Cannot delete a closed session." },
+        { status: 400 }
+      );
+    }
+
     const result = await db.collection("sessions").deleteOne({ _id: sessionObjectId });
     if (result.deletedCount === 0) {
       return NextResponse.json({ error: "Session not found" }, { status: 404 });
     }
 
     return NextResponse.json({ success: true, deletedId: id });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    return apiErrorResponse(error);
   }
 }

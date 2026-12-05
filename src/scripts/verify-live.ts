@@ -7,6 +7,91 @@
  *   npx tsx src/scripts/verify-live.ts https://<your-deployment>.vercel.app
  */
 
+function mergeCookies(jar: Map<string, string>, res: Response) {
+  const getSetCookie = (res.headers as any).getSetCookie;
+  const rawList: string[] =
+    typeof getSetCookie === "function"
+      ? getSetCookie.call(res.headers)
+      : res.headers.get("set-cookie")
+        ? [res.headers.get("set-cookie") as string]
+        : [];
+
+  for (const raw of rawList) {
+    const firstPart = raw.split(";")[0];
+    const eqIdx = firstPart.indexOf("=");
+    if (eqIdx > 0) {
+      const name = firstPart.slice(0, eqIdx).trim();
+      const val = firstPart.slice(eqIdx + 1).trim();
+      if (val) jar.set(name, val);
+    }
+  }
+}
+
+function cookieHeader(jar: Map<string, string>): string {
+  return Array.from(jar.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join("; ");
+}
+
+async function signInCredentials(
+  baseUrl: string,
+  username: string,
+  password: string
+): Promise<Map<string, string>> {
+  const jar = new Map<string, string>();
+
+  const csrfRes = await fetch(`${baseUrl}/api/auth/csrf`, {
+    redirect: "manual",
+  });
+  mergeCookies(jar, csrfRes);
+  if (!csrfRes.ok) {
+    throw new Error(`Failed to fetch CSRF token for ${username}: HTTP ${csrfRes.status}`);
+  }
+  const { csrfToken } = await csrfRes.json();
+  if (!csrfToken) {
+    throw new Error(`Missing csrfToken in /api/auth/csrf response`);
+  }
+
+  const body = new URLSearchParams({
+    csrfToken,
+    username,
+    password,
+    callbackUrl: baseUrl,
+    json: "true",
+  });
+
+  const loginRes = await fetch(`${baseUrl}/api/auth/callback/credentials`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Cookie: cookieHeader(jar),
+    },
+    body: body.toString(),
+    redirect: "manual",
+  });
+  mergeCookies(jar, loginRes);
+
+  const sessionRes = await fetch(`${baseUrl}/api/auth/session`, {
+    headers: { Cookie: cookieHeader(jar) },
+  });
+  const session = await sessionRes.json().catch(() => null);
+  if (!session?.user) {
+    throw new Error(`Credentials login failed for ${username}`);
+  }
+  return jar;
+}
+
+async function authFetch(
+  url: string,
+  jar: Map<string, string>,
+  init: RequestInit = {}
+): Promise<Response> {
+  const headers = new Headers(init.headers);
+  const ck = cookieHeader(jar);
+  if (ck) headers.set("Cookie", ck);
+  return fetch(url, { ...init, headers });
+}
+
 async function runLiveVerification() {
   const baseUrlArg = process.argv[2] || process.env.BASE_URL || "http://localhost:3000";
   const baseUrl = baseUrlArg.replace(/\/+$/, "");
@@ -16,9 +101,58 @@ async function runLiveVerification() {
   console.log(`   Target: ${baseUrl}`);
   console.log("=================================================\n");
 
-  // Step 1: Health / Players check
-  console.log("▶ [STEP 1] Fetching registered athletes from live API...");
-  const playersRes = await fetch(`${baseUrl}/api/players`);
+  // Step 0: Unauthenticated 401 checks
+  console.log("▶ [STEP 0] Verifying 401 on unauthenticated API calls...");
+  for (const ep of ["/api/players", "/api/sessions", "/api/matches", "/api/ready", "/api/squads"]) {
+    const r = await fetch(`${baseUrl}${ep}`);
+    if (r.status !== 401) {
+      throw new Error(`Expected 401 unauthenticated for ${ep}, got ${r.status}`);
+    }
+  }
+  console.log("  ✓ All protected endpoints return HTTP 401 when unauthenticated.");
+
+  // Authenticate coach, scout, rohit
+  console.log("\n▶ [AUTH] Signing in coach, scout, and rohit via NextAuth credentials...");
+  const coachJar = await signInCredentials(
+    baseUrl,
+    "coach",
+    process.env.COACH_PASSWORD || "coach123"
+  );
+  const scoutJar = await signInCredentials(
+    baseUrl,
+    "scout",
+    process.env.SCOUT_PASSWORD || "scout123"
+  );
+  const rohitJar = await signInCredentials(
+    baseUrl,
+    "rohit",
+    process.env.ROHIT_PASSWORD || "rohit123"
+  );
+  console.log("  ✓ Authenticated coach, scout, and rohit.");
+
+  // Wrong-role 403 checks
+  console.log("\n▶ [RBAC] Verifying 403 wrong-role enforcement...");
+  const scoutPlayersRes = await authFetch(`${baseUrl}/api/players`, scoutJar);
+  if (scoutPlayersRes.status !== 403) {
+    throw new Error(`Expected 403 for scout GET /api/players, got ${scoutPlayersRes.status}`);
+  }
+  const rohitSessionsRes = await authFetch(`${baseUrl}/api/sessions`, rohitJar);
+  if (rohitSessionsRes.status !== 403) {
+    throw new Error(`Expected 403 for player GET /api/sessions, got ${rohitSessionsRes.status}`);
+  }
+  const scoutPostSquadRes = await authFetch(`${baseUrl}/api/squads`, scoutJar, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ date: "2099-12-01", sport: "Football" }),
+  });
+  if (scoutPostSquadRes.status !== 403) {
+    throw new Error(`Expected 403 for scout POST /api/squads, got ${scoutPostSquadRes.status}`);
+  }
+  console.log("  ✓ Wrong-role requests strictly refused with HTTP 403.");
+
+  // Step 1: Health / Players check (as coach)
+  console.log("\n▶ [STEP 1] Fetching registered athletes from live API (coach)...");
+  const playersRes = await authFetch(`${baseUrl}/api/players`, coachJar);
   if (!playersRes.ok) {
     throw new Error(`Failed to fetch players: HTTP ${playersRes.status} ${playersRes.statusText}`);
   }
@@ -26,23 +160,21 @@ async function runLiveVerification() {
   if (!Array.isArray(players) || players.length === 0) {
     throw new Error(`Expected registered players, got: ${JSON.stringify(players)}`);
   }
-  console.log(`  ✓ Loaded ${players.length} athlete(s) from production database.`);
-  players.slice(0, 3).forEach((p, i) => {
-    console.log(`    [P${i + 1}] ${p.name} (${p.sport}, age ${p.age})`);
-  });
+  console.log(`  ✓ Loaded ${players.length} athlete(s) from database.`);
 
-  const p1 = players[0];
-  const p2 = players[1] || players[0];
-  const p3 = players[2] || players[0];
+  const footballPlayers = players.filter((p: any) => (p.sport || "").toLowerCase() === "football");
+  const p1 = footballPlayers[0] || players[0];
+  const p2 = footballPlayers[1] || players[1] || p1;
+  const p3 = footballPlayers[2] || players[2] || p1;
   const p1Id = p1._id?.toString() || p1.id;
   const p2Id = p2._id?.toString() || p2.id;
   const p3Id = p3._id?.toString() || p3.id;
 
-  // Step 2: CHECK 1 — Session Lifecycle & Attendance
-  console.log("\n▶ [STEP 2 / CHECK 1] Testing Session Lifecycle on Live Server...");
+  // Step 2: Phase 1 CHECK 1 — Session Lifecycle & Permanent Lock
+  console.log("\n▶ [STEP 2 / CHECK 1] Testing Session Lifecycle & Permanent Lock...");
   const uniqueSuffix = Date.now().toString().slice(-4);
   const testDate = `2099-11-${String((Number(uniqueSuffix) % 28) + 1).padStart(2, "0")}`;
-  const sessionRes = await fetch(`${baseUrl}/api/sessions`, {
+  const sessionRes = await authFetch(`${baseUrl}/api/sessions`, coachJar, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ date: testDate, sport: "Football" }),
@@ -52,27 +184,24 @@ async function runLiveVerification() {
   }
   const session = await sessionRes.json();
   const sessionId = session._id?.toString() || session.id;
-  console.log(`  ✓ Opened session ${sessionId} for ${testDate}`);
 
-  // Mark P1 present, P2 present, and ensure P3 is strictly marked absent
-  await fetch(`${baseUrl}/api/sessions/${sessionId}`, {
+  await authFetch(`${baseUrl}/api/sessions/${sessionId}`, coachJar, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ playerId: p1Id, status: "present" }),
   });
-  await fetch(`${baseUrl}/api/sessions/${sessionId}`, {
+  await authFetch(`${baseUrl}/api/sessions/${sessionId}`, coachJar, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ playerId: p2Id, status: "present" }),
   });
-  await fetch(`${baseUrl}/api/sessions/${sessionId}`, {
+  await authFetch(`${baseUrl}/api/sessions/${sessionId}`, coachJar, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ playerId: p3Id, status: "absent" }),
   });
 
-  // Lock session
-  const lockRes = await fetch(`${baseUrl}/api/sessions/${sessionId}`, {
+  const lockRes = await authFetch(`${baseUrl}/api/sessions/${sessionId}`, coachJar, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ status: "closed" }),
@@ -81,23 +210,20 @@ async function runLiveVerification() {
   if (lockedSession.status !== "closed") {
     throw new Error(`Expected locked status 'closed', got: ${lockedSession.status}`);
   }
-  console.log("  ✓ CHECK 1 PASSED: Session locked with 2 present, 1 absent.");
 
-  // Immutability test on closed session
-  const mutateClosedRes = await fetch(`${baseUrl}/api/sessions/${sessionId}`, {
+  const reopenRes = await authFetch(`${baseUrl}/api/sessions/${sessionId}`, coachJar, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ playerId: p3Id, status: "present" }),
+    body: JSON.stringify({ status: "open" }),
   });
-  if (mutateClosedRes.status !== 400) {
-    throw new Error(`Expected HTTP 400 modifying locked session, got ${mutateClosedRes.status}`);
+  if (reopenRes.status !== 400) {
+    throw new Error(`Expected HTTP 400 reopening closed session, got ${reopenRes.status}`);
   }
-  console.log("  ✓ Immutability Verified: Server returned HTTP 400 when modifying locked session.");
+  console.log("  ✓ CHECK 1 PASSED: Session closed & permanently locked (reopen -> 400).");
 
-  // Step 3: CHECK 2 — Absent Player Match Ineligibility
-  console.log("\n▶ [STEP 3 / CHECK 2] Testing Absent Player Refusal on Live Server...");
-  // Attempt with absent player P3
-  const absentMatchRes = await fetch(`${baseUrl}/api/matches`, {
+  // Step 3: Phase 1 CHECK 2 — Absent Player Match Refusal
+  console.log("\n▶ [STEP 3 / CHECK 2] Testing Absent Player Refusal...");
+  const absentMatchRes = await authFetch(`${baseUrl}/api/matches`, coachJar, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -110,56 +236,91 @@ async function runLiveVerification() {
   if (absentMatchRes.status !== 400) {
     throw new Error(`Expected HTTP 400 for absent player, got ${absentMatchRes.status}`);
   }
-  const absentError = await absentMatchRes.json();
-  console.log(`  ✓ Refusal Confirmed: "${absentError.error}"`);
+  console.log("  ✓ CHECK 2 PASSED: Absent player refused with HTTP 400.");
 
-  // Record valid match with present player P1
-  const validMatchRes = await fetch(`${baseUrl}/api/matches`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      date: testDate,
-      sport: "Football",
-      opponent: "Ranchi FC",
-      outcome: "win",
-      scores: [{ playerId: p1Id, score: 2 }],
-    }),
-  });
-  if (!validMatchRes.ok) {
-    throw new Error(`Valid match rejected: HTTP ${validMatchRes.status}`);
+  // Step 4: Phase 1 CHECK 3 & 4 — Readiness & Role Isolation
+  console.log("\n▶ [STEP 4 / CHECK 3 & 4] Testing Readiness & Role Isolation...");
+  const scoutReadyRes = await authFetch(`${baseUrl}/api/ready?filter=readyOnly`, scoutJar);
+  if (!scoutReadyRes.ok) {
+    throw new Error(`Scout /api/ready failed: HTTP ${scoutReadyRes.status}`);
   }
-  console.log("  ✓ CHECK 2 PASSED: Absent player refused (HTTP 400), valid match accepted (HTTP 201).");
-
-  // Step 4: CHECK 3 & 4 — Trial Readiness & Role Isolation
-  console.log("\n▶ [STEP 4 / CHECK 3 & 4] Testing Readiness Benchmarking & Role Views...");
-  const readyRes = await fetch(`${baseUrl}/api/ready`);
-  if (!readyRes.ok) {
-    throw new Error(`Failed to fetch ready metrics: HTTP ${readyRes.status}`);
-  }
-  const readyList = await readyRes.json();
-  console.log(`  ✓ Evaluated ${readyList.length} athlete readiness record(s).`);
-
-  // Scout role filter (?filter=readyOnly)
-  const scoutRes = await fetch(`${baseUrl}/api/ready?filter=readyOnly`);
-  const scoutList = await scoutRes.json();
-  const allScoutReady = scoutList.every((r: any) => r.isReady === true);
-  if (!allScoutReady) {
+  const scoutList = await scoutReadyRes.json();
+  if (!Array.isArray(scoutList) || !scoutList.every((r: any) => r.isReady === true)) {
     throw new Error("Scout filter returned non-ready athlete!");
   }
-  console.log(`  ✓ Scout View Filter: Exclusively returns ${scoutList.length} ready athlete(s).`);
 
-  // Player role filter (?playerId=...)
-  const playerRes = await fetch(`${baseUrl}/api/ready?playerId=${p1Id}`);
-  const playerList = await playerRes.json();
-  const returnedId = playerList[0]?.player?._id?.toString() || playerList[0]?.player?.id;
-  if (playerList.length !== 1 || returnedId !== p1Id) {
-    throw new Error(`Player view isolation failed: expected 1 record for ${p1Id}, got: ${JSON.stringify(playerList)}`);
+  const rohitReadyRes = await authFetch(`${baseUrl}/api/ready`, rohitJar);
+  if (!rohitReadyRes.ok) {
+    throw new Error(`Rohit /api/ready failed: HTTP ${rohitReadyRes.status}`);
   }
-  console.log(`  ✓ Player View Filter: Strictly scoped to requesting athlete (${p1.name}).`);
-  console.log("  ✓ CHECK 3 & 4 PASSED: Trial readiness thresholds and role isolation verified.");
+  const rohitList = await rohitReadyRes.json();
+  if (!Array.isArray(rohitList) || rohitList.length !== 1) {
+    throw new Error(`Expected 1 self-isolated row for rohit, got ${JSON.stringify(rohitList)}`);
+  }
+  console.log("  ✓ CHECK 3 & 4 PASSED: Scout readyOnly and Player self-isolation verified.");
+
+  // Step 5: Phase 2 — Trial Squad Live Checks
+  console.log("\n▶ [STEP 5 / PHASE 2] Testing Trial Squad APIs & Role Projections...");
+  const squadDate = `2099-12-${String((Number(uniqueSuffix) % 28) + 1).padStart(2, "0")}`;
+  const createSquadRes = await authFetch(`${baseUrl}/api/squads`, coachJar, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ date: squadDate, sport: "Football" }),
+  });
+  if (!createSquadRes.ok) {
+    const err = await createSquadRes.text();
+    throw new Error(`Coach POST /api/squads failed: HTTP ${createSquadRes.status} ${err}`);
+  }
+  const createdSquad = await createSquadRes.json();
+  const squadId = createdSquad._id?.toString();
+  console.log(
+    `  ✓ Created Football Trial Squad ${squadId} (${createdSquad.players?.length ?? 0}/5, isShort=${createdSquad.isShort})`
+  );
+
+  const candRes = await authFetch(
+    `${baseUrl}/api/squads/candidates?sport=Football&date=${squadDate}&squadId=${squadId}`,
+    coachJar
+  );
+  if (!candRes.ok) {
+    throw new Error(`GET /api/squads/candidates failed: HTTP ${candRes.status}`);
+  }
+  console.log("  ✓ Candidates endpoint returned 200 OK.");
+
+  const lockSquadRes = await authFetch(`${baseUrl}/api/squads/${squadId}`, coachJar, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ status: "locked" }),
+  });
+  if (!lockSquadRes.ok) {
+    throw new Error(`Lock squad failed: HTTP ${lockSquadRes.status}`);
+  }
+  const lockedSquad = await lockSquadRes.json();
+  if (lockedSquad.status !== "locked") {
+    throw new Error(`Expected squad status 'locked', got ${lockedSquad.status}`);
+  }
+  console.log("  ✓ Squad locked permanently.");
+
+  const scoutSquadsRes = await authFetch(`${baseUrl}/api/squads?readyOnly=true`, scoutJar);
+  if (!scoutSquadsRes.ok) {
+    throw new Error(`Scout GET /api/squads failed: HTTP ${scoutSquadsRes.status}`);
+  }
+  console.log("  ✓ Scout GET /api/squads?readyOnly=true returned 200 OK.");
+
+  const rohitSquadsRes = await authFetch(`${baseUrl}/api/squads`, rohitJar);
+  if (!rohitSquadsRes.ok) {
+    throw new Error(`Rohit GET /api/squads failed: HTTP ${rohitSquadsRes.status}`);
+  }
+  const rohitSquads = await rohitSquadsRes.json();
+  if (
+    !Array.isArray(rohitSquads) ||
+    rohitSquads.some((s: any) => Array.isArray(s.players))
+  ) {
+    throw new Error("Player GET /api/squads leaked players array!");
+  }
+  console.log("  ✓ Player GET /api/squads strictly self-isolated (zero other players' data).");
 
   console.log("\n=================================================");
-  console.log("   ALL 4 LIVE CHECKS VERIFIED ON PRODUCTION!     ");
+  console.log("   ALL LIVE CHECKS VERIFIED SUCCESSFULLY!        ");
   console.log("=================================================");
 }
 

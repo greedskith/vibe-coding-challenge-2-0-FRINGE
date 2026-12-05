@@ -57,4 +57,42 @@ export interface ReadyResult {
   attendancePct: number;
   matchCount: number;
   isReady: boolean;
+  averageScore?: number | null;
+  scoredMatchCount?: number;
+}
+
+export interface TrialSquadPlayer {
+  playerId: ObjectId | string;
+  name: string;
+  sport: string;
+  averageScore: number | null;
+  scoredMatchCount: number;
+  attendancePct: number;
+  matchCount: number;
+}
+
+export interface TrialSquad {
+  _id?: ObjectId | string;
+  name: string;
+  date: string; // YYYY-MM-DD
+  sport: string;
+  status: "open" | "locked";
+  isShort: boolean;
+  players: TrialSquadPlayer[];
+  lockedAt?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface PlayerSquadResult {
+  squadId: string;
+  name: string;
+  date: string;
+  sport: string;
+  squadStatus: "open" | "locked";
+  isShort: boolean;
+  status: "in" | "out";
+  rank: number | null;
+  averageScore: number | null;
+  scoredMatchCount: number;
 }

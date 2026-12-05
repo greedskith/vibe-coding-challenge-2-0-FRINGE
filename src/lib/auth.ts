@@ -15,9 +15,10 @@ export const authOptions: NextAuthOptions = {
         if (!credentials?.username || !credentials?.password) return null;
 
         const username = credentials.username.trim();
+        const escapedUsername = username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         const db = await getDb();
         const user = await db.collection("users").findOne({
-          username: { $regex: new RegExp(`^${username}$`, "i") },
+          username: { $regex: new RegExp(`^${escapedUsername}$`, "i") },
         });
 
         if (!user) return null;
